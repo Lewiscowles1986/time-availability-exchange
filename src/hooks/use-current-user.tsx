@@ -1,10 +1,12 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import type { User } from "@/mocks/db";
 import { useUsers } from "@/lib/api";
+import { storageKey } from "@/lib/storage";
 
 // Mock "login": picks a user from the demo state; swap for real auth later.
-const USER_KEY = "time-coordinator.demo.userId";
-const TZ_KEY = "time-coordinator.demo.timezone";
+// Scoped to the deployment sub-path, like the demo state itself.
+const USER_KEY = storageKey("demo.userId");
+const TZ_KEY = storageKey("demo.timezone");
 
 interface Ctx {
   user: User | undefined;

@@ -8,3 +8,6 @@
 - The host calendar is a custom component (src/components/booking/AvailabilityCalendar.tsx), not a library — keeps the demo dependency-free.
 - Slot times are UTC ISO; each write also stores Slot.meta {tz, locale, createdAt, updatedAt} from the author's browser — for debugging timezone issues, never used for display.
 - Time entry uses native date/time/select inputs grouped in a fieldset (SlotTimeFields) — the user rejected custom pickers and length dropdowns.
+- Builds: `npm run build` is SSR (Nitro/Cloudflare, `.output/`); `npm run build:static` sets PAGES_STATIC=1 to prerender every route and emit `dist/client/` for static hosts. GITHUB_PAGES_BASE sets the served sub-path and drives asset URLs, the MSW worker URL, the router basepath and the storage namespace.
+- Never hardcode a root-absolute URL (`/api/...`, `/favicon.ico`); derive it from import.meta.env.BASE_URL, so both "/" and a Pages sub-path work.
+- localStorage keys must go through src/lib/storage.ts (`storageKey`), which appends the MD5 of the deployment sub-path; "/" hashes to the same value always, while /somepath/a and /somepath/b differ. Bare localStorage.getItem/setItem with a constant key is a bug — it leaks state between previews on one origin.

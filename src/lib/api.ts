@@ -2,8 +2,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { DemoState, HostSettings, Slot, User } from "@/mocks/db";
 import { useCurrentUser } from "@/hooks/use-current-user";
 
+// The API lives under the same base path the app is served from (e.g. /repo/api/...).
+export const API_ROOT = import.meta.env.BASE_URL.replace(/\/$/, "");
+
 async function req<T>(path: string, userId: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(`${API_ROOT}${path}`, {
     ...init,
     headers: { "content-type": "application/json", "x-user-id": userId, ...(init?.headers ?? {}) },
   });

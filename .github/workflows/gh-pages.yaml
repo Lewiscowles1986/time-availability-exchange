@@ -14,10 +14,13 @@
 # served in the build itself (no reliance on a later main deploy).
 #
 # The app is built differently per case so every part is correct:
-#   * preview builds set VITE_PREVIEW=true (amber banner), a branch label, a
-#     PR-specific VITE_STORAGE_NAMESPACE (isolated IndexedDB), and a Vite base
-#     rooted at preview-builds/<branch>/.
-#   * main builds set the normal repo base and the absolute og:image base URL.
+#   * preview builds set VITE_PREVIEW=true (amber banner), a branch label, and a
+#     Vite base rooted at preview-builds/<branch>/. Storage isolates itself: every
+#     localStorage key is namespaced by the MD5 of that base path.
+#   * main builds set the normal repo base and deploy to the Pages root.
+#
+# Both builds set PAGES_STATIC=1: the app is prerendered to static HTML (no Nitro
+# worker), and dist/client is what gets published.
 name: GitHub Pages
 
 on:
@@ -83,20 +86,29 @@ jobs:
       - name: Build preview
         if: github.event_name == 'pull_request'
         env:
+          # Static, client-only build rooted at the per-branch subpath.
           GITHUB_PAGES_BASE: ${{ steps.cfg.outputs.preview_base }}
+          PAGES_STATIC: "1"
           VITE_PREVIEW: "true"
           VITE_PREVIEW_LABEL: ${{ steps.cfg.outputs.branch }}
-          VITE_STORAGE_NAMESPACE: preview-${{ steps.cfg.outputs.slug }}
           VITE_DEPLOYED_REF: ${{ github.sha }}
+        # The static build writes the app shell to dist/client/index.html and a 404.html
+        # copy for deep links (GitHub Pages serves 404.html for unknown paths).
         run: npm run build
 
       - name: Deploy preview to preview-builds/<branch>
         if: github.event_name == 'pull_request'
         uses: peaceiris/actions-gh-pages@v4
+        env:
+          # The repository is a SHA-256 (object-format) repo, but the action runs a plain
+          # `git init`, which defaults to SHA-1 — the push then fails with "the receiving end
+          # does not support this repository's hash algorithm". Git reads GIT_DEFAULT_HASH for
+          # new repositories, and the action spawns git with process.env, so it inherits this.
+          GIT_DEFAULT_HASH: sha256
         with:
           publish_branch: gh-pages
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: dist
+          publish_dir: dist/client
           destination_dir: preview-builds/${{ steps.cfg.outputs.slug }}
 
       - name: Comment preview link on PR
@@ -147,8 +159,9 @@ jobs:
       - name: Build main
         if: github.event_name != 'pull_request'
         env:
+          # Static, client-only build rooted at the site base (repo subpath or domain root).
           GITHUB_PAGES_BASE: ${{ steps.cfg.outputs.main_base }}
-          PAGES_ASSET_BASE_URL: ${{ steps.cfg.outputs.site_url }}/
+          PAGES_STATIC: "1"
           # Docs links in the built app pin to this revision: the tag when
           # deploying a release, the commit SHA otherwise — evergreen docs for
           # the deployed software.
@@ -158,10 +171,13 @@ jobs:
       - name: Deploy main to root
         if: github.event_name != 'pull_request'
         uses: peaceiris/actions-gh-pages@v4
+        env:
+          # Same as the preview deploy: keep the action's throwaway repo SHA-256.
+          GIT_DEFAULT_HASH: sha256
         with:
           publish_branch: gh-pages
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: dist
+          publish_dir: dist/client
           destination_dir: ./
           keep_files: true
 
@@ -177,6 +193,9 @@ jobs:
       - name: Force redeploy of GitHub Pages
         if: github.event_name != 'pull_request'
         uses: peaceiris/actions-gh-pages@v4
+        env:
+          # Same as the other deploys: keep the action's throwaway repo SHA-256.
+          GIT_DEFAULT_HASH: sha256
         with:
           publish_branch: gh-pages
           github_token: ${{ secrets.GITHUB_TOKEN }}

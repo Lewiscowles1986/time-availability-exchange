@@ -18,8 +18,11 @@
     "api:migrate": "bun run api:config:local && wrangler d1 migrations apply time-coordinator --local -c backend/wrangler.local.json",
     "api:migrate:remote": "bun run api:config && wrangler d1 migrations apply time-coordinator --remote -c backend/wrangler.local.json",
     "api:deploy": "bun run api:config && wrangler deploy -c backend/wrangler.local.json",
-    "build:pages": "vite build",
-    "api:config:local": "node backend/scripts/gen-wrangler-config.mjs --local"
+    "build:static": "PAGES_STATIC=1 vite build",
+    "preview:static": "vite preview",
+    "api:config:local": "node backend/scripts/gen-wrangler-config.mjs --local",
+    "build:pages": "PAGES_STATIC=1 vite build",
+    "preview:pages": "PAGES_STATIC=1 vite build && vite preview"
   },
   "overrides": {
     "rolldown": "1.2.1",
@@ -98,6 +101,7 @@
     "globals": "^15.15.0",
     "jsdom": "^20.0.3",
     "nitro": "3.0.260603-beta",
+    "playwright": "^1.65.2",
     "prettier": "^3.7.3",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.73.0",
