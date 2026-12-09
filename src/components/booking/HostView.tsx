@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { toast } from "sonner";
-import { CalendarClock, Plus, XCircle } from "lucide-react";
+import { CalendarClock, Plus, X, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
@@ -54,6 +54,8 @@ export function HostView({ booking = false }: { booking?: boolean }) {
   const { data: slots = [] } = useSlots();
   const { data: settings } = useSettings();
   const { data: org } = useOrgSettings();
+  // Clicking any slot shows its details in the side panel; the dialogs are opened from there.
+  const [selected, setSelected] = useState<Slot | null>(null);
   const [managing, setManaging] = useState<Slot | null>(null);
   const [bookingSlot, setBooking] = useState<Slot | null>(null);
   const [creating, setCreating] = useState<string | null>(null);
@@ -86,8 +88,12 @@ export function HostView({ booking = false }: { booking?: boolean }) {
       <span className="block truncate opacity-80">
         {timeRange(s, timezone)}
         {s.status === "booked" ? ` · ${s.outreach?.name ?? name(s.bookedBy)}` : ""}
-        {s.summary ? ` · ${s.summary}` : ""}
       </span>
+      {/* The reason for the booking is already in the summary; the type name above covers the
+          rest, so repeating "Screening call · outreach" here only truncates in a narrow cell. */}
+      {s.summary && !s.summary.startsWith(typeName(s.typeId)) && (
+        <span className="block truncate opacity-70">{s.summary}</span>
+      )}
     </>
   );
 
@@ -103,13 +109,7 @@ export function HostView({ booking = false }: { booking?: boolean }) {
         color={(s) => types.find((t) => t.id === s.typeId)?.color}
         blocked={blocked}
         onCreate={readOnly ? () => {} : setCreating}
-        onSelect={
-          readOnly || (outreach && booking)
-            ? (s) => {
-                if (outreach && booking && s.status === "open") setBooking(s);
-              }
-            : (s) => s.status !== "cancelled" && setManaging(s)
-        }
+        onSelect={setSelected}
         label={label}
       />
       <aside className="space-y-4">
@@ -207,6 +207,31 @@ export function HostView({ booking = false }: { booking?: boolean }) {
             <Switch checked={showCancelled} onCheckedChange={setShowCancelled} /> Show cancelled
           </label>
         </div>
+        <div className="rounded-xl border border-border bg-card p-4 text-sm">
+          {selected ? (
+            <SlotDetails
+              slot={selected}
+              onClose={() => setSelected(null)}
+              onManage={
+                readOnly || selected.status === "cancelled"
+                  ? undefined
+                  : () => {
+                      if (selected.status === "open" && outreach && booking) setBooking(selected);
+                      else setManaging(selected);
+                    }
+              }
+              manageLabel={
+                selected.status === "open" && outreach && booking
+                  ? "Book a candidate"
+                  : selected.status === "open"
+                    ? "Offer details"
+                    : "View or cancel"
+              }
+            />
+          ) : (
+            <p className="text-muted-foreground">Select an appointment to see its details here.</p>
+          )}
+        </div>
       </aside>
       {creating && (
         <CreateDialog start={creating} slots={slots} onClose={() => setCreating(null)} />
@@ -245,8 +270,10 @@ function CreateDialog({
   const { offer } = useSlotActions();
   const types = settings?.types ?? [];
   const [typeId, setTypeId] = useState(types[0]?.id ?? "");
+  // Each person's own default length (15 minutes for screening calls, an hour otherwise).
+  const minutes = settings?.defaultMinutes ?? 60;
   const [times, setTimes] = useState<SlotTimes>(() =>
-    timesFromIso(start, new Date(Date.parse(start) + 3600000).toISOString(), timezone),
+    timesFromIso(start, new Date(Date.parse(start) + minutes * 60000).toISOString(), timezone),
   );
   const range = timesToIso(times, timezone);
   const hours = range ? (Date.parse(range.end) - Date.parse(range.start)) / 3600000 : 0;
@@ -532,5 +559,84 @@ function OutreachDialog({ slot, onClose }: { slot: Slot; onClose: () => void }) 
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** Everything about one slot, shown beside the calendar so nothing is hidden by a narrow cell. */
+function SlotDetails({
+  slot,
+  onClose,
+  onManage,
+  manageLabel,
+}: {
+  slot: Slot;
+  onClose: () => void;
+  onManage?: (() => void) | undefined;
+  manageLabel: string;
+}) {
+  const { timezone, users } = useCurrentUser();
+  const type = useSettings().data?.types.find((t) => t.id === slot.typeId);
+  const who =
+    slot.outreach?.name ?? users.find((u) => u.id === slot.bookedBy)?.name ?? slot.bookedBy;
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-start justify-between gap-2">
+        <p className="font-medium">{type?.name ?? "Availability"}</p>
+        <Button size="icon" variant="ghost" aria-label="Close details" onClick={onClose}>
+          <X />
+        </Button>
+      </div>
+      <dl className="space-y-1 text-muted-foreground">
+        <div className="flex gap-2">
+          <dt className="w-20 shrink-0">When</dt>
+          <dd className="min-w-0 text-foreground">
+            {fmtDay(slot.start, timezone)}, {timeRange(slot, timezone)}
+          </dd>
+        </div>
+        <div className="flex gap-2">
+          <dt className="w-20 shrink-0">Status</dt>
+          <dd className="min-w-0 text-foreground capitalize">{slot.status}</dd>
+        </div>
+        {slot.status === "booked" && (
+          <div className="flex gap-2">
+            <dt className="w-20 shrink-0">Booked by</dt>
+            <dd className="min-w-0 text-foreground">
+              {who}
+              {slot.outreach && (
+                <span className="block truncate text-xs text-muted-foreground">
+                  {slot.outreach.email} · {slot.outreach.phone}
+                </span>
+              )}
+            </dd>
+          </div>
+        )}
+        {slot.summary && (
+          <div className="flex gap-2">
+            <dt className="w-20 shrink-0">For</dt>
+            <dd className="min-w-0 text-foreground">{slot.summary}</dd>
+          </div>
+        )}
+        {slot.rescheduledFrom && (
+          <div className="flex gap-2">
+            <dt className="w-20 shrink-0">Moved</dt>
+            <dd className="min-w-0 text-foreground">
+              from {fmtDay(slot.rescheduledFrom, timezone)}
+            </dd>
+          </div>
+        )}
+        {slot.cancelReason && (
+          <div className="flex gap-2">
+            <dt className="w-20 shrink-0">Cancelled</dt>
+            <dd className="min-w-0 text-foreground">“{slot.cancelReason}”</dd>
+          </div>
+        )}
+      </dl>
+      {onManage && (
+        <Button size="sm" className="w-full" onClick={onManage}>
+          {manageLabel}
+        </Button>
+      )}
+    </div>
   );
 }

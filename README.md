@@ -63,7 +63,8 @@ Maya Chen also accept the passkey option. These credentials are demo fixtures in
   any person (their account stays their own), sets the organisation window, and is always
   read-only: an admin looks at schedules, never offers or books time. Their home page is an
   **overview** rather than a diary: how much time is waiting to be booked, which bookings are
-  upcoming or lapsed, and each candidate's queue.
+  upcoming or lapsed, and each candidate's queue. Their screening calls default to **15-minute**
+  slots (each person can change their own default length in Settings).
 - Two people offering availability (hosts).
 - Employees from Vietnam, the UK and Germany who book **mentoring and office hours**.
 - Interview candidates from France, Italy, Estonia and Vietnam who book **named interview

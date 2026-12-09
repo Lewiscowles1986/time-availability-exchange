@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ChevronLeft, ChevronRight, ChevronUp } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { Slot } from "@/mocks/db";
 import {
@@ -34,6 +34,10 @@ function useNarrowCalendar() {
 
 export type CalView = "day" | "week" | "month";
 const HOUR = 48;
+/** Tallest the grid grows before it scrolls instead of stretching the page. */
+const VIEWPORT_CAP = 560;
+/** Hours one "show earlier/later" click reveals. Always all offered; the result is clamped. */
+const STEP_SIZES = [4, 2, 1] as const;
 const pad = (n: number) => String(n).padStart(2, "0");
 
 interface Props {
@@ -51,6 +55,15 @@ interface Props {
   /** Category colour (hex) for a slot. */
   color: (s: Slot) => string | undefined;
 }
+
+const text = (n: ReactNode): string =>
+  typeof n === "string" || typeof n === "number"
+    ? String(n)
+    : Array.isArray(n)
+      ? n.map(text).join("")
+      : typeof n === "object" && n && "props" in n
+        ? text((n as { props: { children?: ReactNode } }).props.children)
+        : "";
 
 const paint = (s: Slot, c?: string) =>
   !c || s.status === "cancelled"
@@ -154,9 +167,58 @@ export function AvailabilityCalendar(p: Props) {
 
 function TimeGrid(p: Props & { days: string[]; today: string }) {
   const scroller = useRef<HTMLDivElement>(null);
+  const title = (s: Slot) => text(p.label(s));
+
+  // The hours shown start as the bookable part of the day, with "load more" revealing the rest
+  // an hour at a time. The window comes from `blocked()` on the first day shown, which already
+  // reflects the org window narrowed by the person's own settings.
+  const core = useMemo(() => {
+    // Consider every day on screen, not just the first: in a week view the first day is often
+    // in the past, where every hour is blocked, which used to collapse the axis to a stub.
+    const usable = (day: string, h: number) => {
+      const iso = localInputToIso(`${day}T${pad(h)}:00`, p.tz);
+      return !p.blocked(iso, new Date(Date.parse(iso) + 15 * 60000).toISOString());
+    };
+    let from = Infinity;
+    let lastUsable = -1;
+    for (const day of p.days) {
+      for (let h = 0; h < 24; h++) {
+        if (!usable(day, h)) continue;
+        from = Math.min(from, h);
+        lastUsable = Math.max(lastUsable, h);
+      }
+    }
+    // Nothing bookable on screen (e.g. a wholly past week): show the usual working day.
+    if (lastUsable < 0) return { from: 9, to: 18 };
+    // Keep the row after the last usable hour, so the closing time is on the axis.
+    return { from, to: Math.min(24, lastUsable + 2) };
+  }, [p.days.join(","), p.tz]);
+
+  // Reveal extra hours on request, never more than the day allows.
+  // One hour of context above the working day; the closing time is already the last row.
+  const [above, setAbove] = useState(1);
+  const [below, setBelow] = useState(0);
   useEffect(() => {
-    if (scroller.current) scroller.current.scrollTop = 8 * HOUR;
-  }, []);
+    setAbove(1);
+    setBelow(0);
+  }, [p.days.join(","), p.tz]);
+
+  const first = Math.max(0, core.from - above);
+  const last = Math.min(24, core.to + below);
+  const hours = Array.from({ length: last - first }, (_, i) => first + i);
+
+  // Land on the working day whenever the shape of the grid changes.
+  // Keep the working day in view as the window grows or the grid changes shape. The dependency
+  // array length must stay constant, so the span travels as a single value.
+  const span = `${first}-${last}`;
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const target = Math.max(0, (first - 1) * HOUR);
+    el.scrollTop = Math.min(target, Math.max(0, el.scrollHeight - el.clientHeight));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.days.join(","), p.view, p.tz, span]);
+
   const cols = `40px repeat(${p.days.length}, minmax(0, 1fr))`;
   return (
     <div>
@@ -197,10 +259,20 @@ function TimeGrid(p: Props & { days: string[]; today: string }) {
       </div>
       <div className="overflow-x-auto">
         <div className="min-w-[20rem]">
-          <div ref={scroller} className="h-[480px] overflow-y-auto sm:h-[600px]">
+          <LoadMore
+            direction="above"
+            onStep={(hours) => setAbove((n) => Math.min(n + hours, core.from))}
+          />
+          {/* As tall as the hours actually shown, capped so a long day still scrolls rather
+              than pushing the rest of the page out of view. */}
+          <div
+            ref={scroller}
+            className="overflow-y-auto"
+            style={{ height: Math.min(hours.length * HOUR, VIEWPORT_CAP) }}
+          >
             <div className="relative grid" style={{ gridTemplateColumns: cols }}>
               <div>
-                {Array.from({ length: 24 }, (_, h) => (
+                {hours.map((h) => (
                   <div
                     key={h}
                     style={{ height: HOUR }}
@@ -212,7 +284,7 @@ function TimeGrid(p: Props & { days: string[]; today: string }) {
               </div>
               {p.days.map((d) => (
                 <div key={d} className="relative border-l border-border">
-                  {Array.from({ length: 24 }, (_, h) => {
+                  {hours.map((h) => {
                     const iso = localInputToIso(`${d}T${pad(h)}:00`, p.tz);
                     const blocked = p.blocked(
                       iso,
@@ -235,18 +307,25 @@ function TimeGrid(p: Props & { days: string[]; today: string }) {
                   {p.slots
                     .filter((s) => dayKey(s.start, p.tz) === d)
                     .map((s) => {
-                      const top = (minutesOfDay(s.start, p.tz) / 60) * HOUR;
+                      // Position relative to the first hour shown, not midnight.
+                      const top = (minutesOfDay(s.start, p.tz) / 60 - first) * HOUR;
                       const h = Math.max(
                         20,
                         ((Date.parse(s.end) - Date.parse(s.start)) / 3600000) * HOUR,
                       );
+                      // A booking outside the shown hours would otherwise float over the wrong row.
+                      if (top < 0 || top >= hours.length * HOUR) return null;
                       return (
                         <button
                           key={s.id}
                           onClick={() => p.onSelect(s)}
+                          // Narrow cells truncate visually; the full entry is still announced
+                          // and available on hover, so nothing is actually lost.
+                          title={title(s)}
+                          aria-label={title(s)}
                           style={{
                             top,
-                            height: Math.min(h, 24 * HOUR - top),
+                            height: Math.min(h, hours.length * HOUR - top),
                             ...paint(s, p.color(s)),
                           }}
                           className={cn(
@@ -262,13 +341,48 @@ function TimeGrid(p: Props & { days: string[]; today: string }) {
               ))}
             </div>
           </div>
+          <LoadMore
+            direction="below"
+            onStep={(hours) => setBelow((n) => Math.min(n + hours, 24 - core.to))}
+          />
         </div>
       </div>
     </div>
   );
 }
 
+/** Reveals more of the day above or below the working window, in 1/2/4/8-hour blocks. */
+function LoadMore({
+  direction,
+  onStep,
+}: {
+  direction: "above" | "below";
+  onStep: (hours: number) => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-center gap-1 border-b border-border bg-card px-2 py-1 last:border-b-0">
+      <span className="flex items-center gap-1 text-xs text-muted-foreground">
+        <ChevronUp className={cn("size-3", direction === "below" && "rotate-180")} />
+        {direction === "above" ? "Show earlier" : "Show later"}
+      </span>
+      {STEP_SIZES.map((n) => (
+        <Button
+          key={n}
+          size="sm"
+          variant="ghost"
+          className="h-7 px-2 text-xs"
+          onClick={() => onStep(n)}
+          aria-label={`Show ${n} more ${n === 1 ? "hour" : "hours"} ${direction === "above" ? "earlier" : "later"}`}
+        >
+          {n}h
+        </Button>
+      ))}
+    </div>
+  );
+}
+
 function MonthGrid(p: Props & { today: string }) {
+  const title = (s: Slot) => text(p.label(s));
   const first = weekStartKey(p.anchor.slice(0, 8) + "01");
   const month = p.anchor.slice(0, 7);
   const days = Array.from({ length: 42 }, (_, i) => addDays(first, i));
@@ -313,6 +427,8 @@ function MonthGrid(p: Props & { today: string }) {
                 <button
                   key={s.id}
                   onClick={() => p.onSelect(s)}
+                  title={title(s)}
+                  aria-label={title(s)}
                   style={paint(s, p.color(s))}
                   className={cn(
                     "block w-full truncate rounded px-1.5 py-0.5 text-left text-xs",

@@ -574,3 +574,26 @@ describe("outreach brings a candidate into the system", () => {
     );
   });
 });
+
+describe("default slot length", () => {
+  it("screening calls default to 15 minutes, other diaries to an hour", () => {
+    const s = seedState();
+    expect(getSettings(s, "u-admin").defaultMinutes).toBe(15);
+    expect(getSettings(s, "u-host-1").defaultMinutes).toBe(60);
+  });
+
+  it("each person can change their own default, and it is validated", () => {
+    const s = emptyFixture();
+    const saved = updateSettings(s, "u-host-1", {
+      minNoticeDays: 0,
+      types: DEFAULT_TYPES,
+      defaultMinutes: 30,
+    });
+    expect(saved.defaultMinutes).toBe(30);
+    // Theirs only: the other person is untouched.
+    expect(getSettings(s, "u-host-2").defaultMinutes).toBe(60);
+    expect(() =>
+      updateSettings(s, "u-host-1", { minNoticeDays: 0, types: DEFAULT_TYPES, defaultMinutes: 1 }),
+    ).toThrow(/between 5 and 1440/);
+  });
+});

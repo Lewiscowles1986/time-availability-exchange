@@ -145,6 +145,7 @@ function HostSettingsForm() {
   const [workStart, setWorkStart] = useState(DEFAULT_WORK.workStart);
   const [workEnd, setWorkEnd] = useState(DEFAULT_WORK.workEnd);
   const [workDays, setWorkDays] = useState<number[]>(DEFAULT_WORK.workDays);
+  const [minutes, setMinutes] = useState("60");
 
   useEffect(() => {
     if (!data) return;
@@ -153,6 +154,7 @@ function HostSettingsForm() {
     setWorkStart(data.workStart ?? DEFAULT_WORK.workStart);
     setWorkEnd(data.workEnd ?? DEFAULT_WORK.workEnd);
     setWorkDays(data.workDays ?? DEFAULT_WORK.workDays);
+    setMinutes(String(data.defaultMinutes ?? 60));
   }, [data]);
 
   if (user?.role !== "host")
@@ -212,6 +214,19 @@ function HostSettingsForm() {
           className="mt-1 w-32"
           value={days}
           onChange={(e) => setDays(e.target.value)}
+        />
+        <p className="mt-4 mb-1 text-sm text-muted-foreground">
+          New slots are this long by default. This only affects your own diary.
+        </p>
+        <Label htmlFor="default-minutes">Default length (minutes)</Label>
+        <Input
+          id="default-minutes"
+          type="number"
+          min={5}
+          step={5}
+          className="mt-1 w-32"
+          value={minutes}
+          onChange={(e) => setMinutes(e.target.value)}
         />
       </section>
       <section className="rounded-xl border border-border bg-card p-5">
@@ -320,7 +335,15 @@ function HostSettingsForm() {
       <Button
         onClick={() =>
           save.mutate(
-            { minNoticeDays: Number(days), types, timezone, workStart, workEnd, workDays },
+            {
+              defaultMinutes: Number(minutes),
+              minNoticeDays: Number(days),
+              types,
+              timezone,
+              workStart,
+              workEnd,
+              workDays,
+            },
             {
               onSuccess: () => toast.success("Settings saved"),
               onError: (e) => toast.error(e.message),

@@ -126,6 +126,8 @@ export interface HostSettings {
   workEnd?: string;
   /** Days of the week availability can be added: 0 = Sunday … 6 = Saturday. */
   workDays?: number[];
+  /** How long a new slot is by default, in minutes. Personal to each person. */
+  defaultMinutes?: number;
 }
 /** Org-wide window. Personal settings may narrow it, never widen it. Defaults to 9–5, Monday to Friday. */
 export interface OrgSettings {
@@ -207,11 +209,11 @@ export function windowProblem(
  * Bumped whenever the demo data shape changes (v2: admin role, organisation window,
  * weekday-only sample data; v3: employees vs interview candidates, named rounds; v4: a
  * `kind` on each guest and a `summary` on bookings; v5: the admin's screening diary; v6: outreach
- * adds the candidate to the system), so a
+ * adds the candidate to the system; v7: per-person default slot length), so a
  * browser holding an older demo state reseeds instead of showing data that no longer
  * matches the code.
  */
-export const STATE_VERSION = 6;
+export const STATE_VERSION = 7;
 
 export interface DemoState {
   version: number;
@@ -234,6 +236,10 @@ export const DEFAULT_TYPES: AvailabilityType[] = [
 export const SCREENING_TYPES: AvailabilityType[] = [
   { id: "t-screening", name: "Screening calls", color: "#7c3aed", softHours: 4, hardHours: 6 },
 ];
+/** Screening calls are short by default; everything else defaults to an hour. */
+export const DEFAULT_MINUTES: Record<"admin" | "other", number> = { admin: 15, other: 60 };
+const defaultMinutesFor = (u: User) =>
+  u.role === "admin" ? DEFAULT_MINUTES.admin : DEFAULT_MINUTES.other;
 const defaultTypesFor = (u: User) =>
   (offersTime(u) && u.role === "admin" ? SCREENING_TYPES : DEFAULT_TYPES).map((t) => ({ ...t }));
 export function getSettings(s: DemoState, userId: string): HostSettings {
@@ -241,6 +247,7 @@ export function getSettings(s: DemoState, userId: string): HostSettings {
     s.settings?.[userId] ?? {
       minNoticeDays: 0,
       types: defaultTypesFor(findUser(s, userId)),
+      defaultMinutes: defaultMinutesFor(findUser(s, userId)),
       ...DEFAULT_WORK,
       workDays: [...DEFAULT_WORK.workDays],
     }
@@ -307,8 +314,12 @@ export function updateSettings(s: DemoState, userId: string, next: HostSettings)
     .filter((d) => d >= 0 && d <= 6)
     .sort();
   if (!workDays.length) throw new RuleError("Turn on at least one day of the week", 400);
+  const defaultMinutes = Math.round(Number(next.defaultMinutes ?? DEFAULT_MINUTES.other));
+  if (!Number.isFinite(defaultMinutes) || defaultMinutes < 5 || defaultMinutes > 24 * 60)
+    throw new RuleError("Default length must be between 5 and 1440 minutes", 400);
   const out: HostSettings = {
     minNoticeDays: n,
+    defaultMinutes,
     types,
     timezone: next.timezone || DEFAULT_WORK.timezone,
     workStart,
