@@ -1,0 +1,41 @@
+{
+  "version": 7,
+  "users": [
+    {
+      "id": "u-admin",
+      "name": "Avery Quinn",
+      "email": "admin@example.com",
+      "position": "Programme Admin",
+      "location": "United Kingdom",
+      "role": "admin"
+    },
+    {
+      "id": "u-host-1",
+      "name": "Maya Chen",
+      "email": "maya@time-coordinator.demo",
+      "position": "Principal Engineer",
+      "location": "United Kingdom",
+      "role": "host"
+    },
+    {
+      "id": "u-host-2",
+      "name": "Tomás Rivera",
+      "email": "tomas@time-coordinator.demo",
+      "position": "Design Lead",
+      "location": "Spain",
+      "role": "host"
+    }
+  ],
+  "slots": [],
+  "org": {
+    "workStart": "09:00",
+    "workEnd": "17:00",
+    "workDays": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ]
+  }
+}
