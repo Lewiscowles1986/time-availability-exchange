@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { AdminHome } from "@/components/booking/AdminHome";
 import { Home } from "@/components/booking/Home";
 import { GuestView } from "@/components/booking/GuestView";
 import { HostView } from "@/components/booking/HostView";
@@ -35,7 +36,7 @@ function Index() {
         {user.role === "admin" ? "Overview" : host ? "Offering availability" : "Reserving time"} ·{" "}
         {user.name}
       </p>
-      {host || user.role === "admin" ? <HostView /> : <GuestView />}
+      {user.role === "admin" ? <AdminHome /> : host ? <HostView /> : <GuestView />}
     </main>
   );
 }

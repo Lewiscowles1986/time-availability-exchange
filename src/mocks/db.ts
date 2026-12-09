@@ -81,6 +81,11 @@ export interface Slot {
   cancelReason?: string;
   /** What this booking is for, e.g. "Interview · Technical interview (round 2 of 3)". */
   summary?: string;
+  /**
+   * For screening calls the admin books on a candidate's behalf, before that candidate
+   * has an account. Email and phone are how they are added to the system.
+   */
+  outreach?: { name: string; email: string; phone: string };
   rescheduledFrom?: string;
   typeId?: string;
   /** Debug metadata: the timezone and locale the author's browser used when the times were entered. Times themselves are always UTC. */
@@ -199,11 +204,11 @@ export function windowProblem(
 /**
  * Bumped whenever the demo data shape changes (v2: admin role, organisation window,
  * weekday-only sample data; v3: employees vs interview candidates, named rounds; v4: a
- * `kind` on each guest and a `summary` on bookings), so a
+ * `kind` on each guest and a `summary` on bookings; v5: the admin's screening diary), so a
  * browser holding an older demo state reseeds instead of showing data that no longer
  * matches the code.
  */
-export const STATE_VERSION = 4;
+export const STATE_VERSION = 5;
 
 export interface DemoState {
   version: number;
@@ -214,16 +219,25 @@ export interface DemoState {
   org?: OrgSettings;
 }
 
+/** Anyone who offers availability: the hosts, and the admin (screening calls for outreach). */
+export const offersTime = (u: User) => u.role === "host" || u.role === "admin";
+
 export const DEFAULT_TYPES: AvailabilityType[] = [
   { id: "t-mentoring", name: "Mentoring", color: "#c2410c", softHours: 2, hardHours: 3 },
   { id: "t-interview", name: "Interviews", color: "#2563eb", hardHours: 4 },
   { id: "t-office", name: "Office hours", color: "#15803d", softHours: 5 },
 ];
+/** The admin's default availability: screening calls for initial candidate outreach. */
+export const SCREENING_TYPES: AvailabilityType[] = [
+  { id: "t-screening", name: "Screening calls", color: "#7c3aed", softHours: 4, hardHours: 6 },
+];
+const defaultTypesFor = (u: User) =>
+  (offersTime(u) && u.role === "admin" ? SCREENING_TYPES : DEFAULT_TYPES).map((t) => ({ ...t }));
 export function getSettings(s: DemoState, userId: string): HostSettings {
   return (
     s.settings?.[userId] ?? {
       minNoticeDays: 0,
-      types: DEFAULT_TYPES.map((t) => ({ ...t })),
+      types: defaultTypesFor(findUser(s, userId)),
       ...DEFAULT_WORK,
       workDays: [...DEFAULT_WORK.workDays],
     }
@@ -254,7 +268,7 @@ export function updateOrg(s: DemoState, userId: string, next: OrgSettings): OrgS
   return s.org;
 }
 export function updateSettings(s: DemoState, userId: string, next: HostSettings): HostSettings {
-  if (findUser(s, userId).role !== "host")
+  if (!offersTime(findUser(s, userId)))
     throw new RuleError("Only people offering time have availability settings");
   const n = Math.floor(Number(next.minNoticeDays));
   if (!Number.isFinite(n) || n < 0) throw new RuleError("Days out must be 0 or more", 400);
@@ -576,6 +590,16 @@ export function seedState(): DemoState {
     }
   }
 
+  // The admin's outreach diary: screening calls, offered but not listed to candidates.
+  add("u-admin", 1, 10, "t-screening", "open");
+  add("u-admin", 1, 15, "t-screening", "open");
+  add("u-admin", 2, 11, "t-screening", "open");
+  add("u-admin", 3, 14, "t-screening", "booked", {
+    bookedBy: "sam@example.com",
+    summary: "Screening call · outreach",
+    outreach: { name: "Sam Whitfield", email: "sam@example.com", phone: "+44 7700 900456" },
+  });
+
   // A few open windows so there is always something new to reserve.
   add("u-host-1", 1, 11, "t-mentoring", "open");
   add("u-host-1", 2, 15, "t-office", "open");
@@ -654,7 +678,7 @@ export function offerSlot(
   now = Date.now(),
   ctx?: ClientContext,
 ): Slot {
-  if (findUser(s, userId).role !== "host")
+  if (!offersTime(findUser(s, userId)))
     throw new RuleError("Only people offering time can add availability");
   validRange(start, end);
   checkAvailabilityRules(s, userId, start, end, typeId, now);
@@ -673,12 +697,49 @@ export function offerSlot(
   return slot;
 }
 
-/** Guest reserves an open slot. */
-export function bookSlot(s: DemoState, userId: string, slotId: string): Slot {
-  if (findUser(s, userId).role !== "guest")
-    throw new RuleError("Only reserving participants can book");
+export interface OutreachContact {
+  name: string;
+  email: string;
+  phone: string;
+}
+
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/**
+ * A candidate reserves an open slot.
+ * The admin may instead book it on a candidate's behalf — an outreach screening call —
+ * which is the only way someone with no account yet is brought into the system.
+ */
+export function bookSlot(
+  s: DemoState,
+  userId: string,
+  slotId: string,
+  outreach?: OutreachContact,
+): Slot {
+  const me = findUser(s, userId);
   const slot = findSlot(s, slotId);
   if (slot.status !== "open") throw new RuleError("This slot is no longer available", 409);
+
+  if (outreach) {
+    if (me.role !== "admin")
+      throw new RuleError("Only an admin can book a slot for someone else", 403);
+    const name = outreach.name.trim();
+    const email = outreach.email.trim().toLowerCase();
+    const phone = outreach.phone.trim();
+    if (!name) throw new RuleError("A candidate needs a name", 400);
+    if (!EMAIL.test(email)) throw new RuleError("That email address doesn't look right", 400);
+    if (!/^[\d+()\s-]{6,}$/.test(phone))
+      throw new RuleError("That phone number doesn't look right", 400);
+    if (s.slots.some((x) => x.bookedBy === email))
+      throw new RuleError("That candidate already has an appointment", 409);
+    slot.status = "booked";
+    // Booked by email until they have an account of their own.
+    slot.bookedBy = email;
+    slot.outreach = { name, email, phone };
+    return slot;
+  }
+
+  if (me.role !== "guest") throw new RuleError("Only reserving participants can book");
   slot.status = "booked";
   slot.bookedBy = userId;
   return slot;
@@ -723,11 +784,43 @@ export function cancelSlot(s: DemoState, userId: string, slotId: string, reason?
 }
 
 /** What a given user sees. Hosts: their own slots. Candidates: open time plus their own appointments (cancelled ones included). */
+/** The admin's own diary: screening calls for candidate outreach. Never listed to anyone else. */
+export function isAdminDiary(s: DemoState, hostId: string): boolean {
+  return s.users.find((u) => u.id === hostId)?.role === "admin";
+}
+
 export function visibleSlots(s: DemoState, userId: string): Slot[] {
-  const u = findUser(s, userId);
+  // Someone booked by email (an outreach candidate) has no account yet: give them only
+  // the call they are personally on.
+  const u = s.users.find((x) => x.id === userId) ?? s.users.find((x) => x.email === userId);
+  if (!u) {
+    const email = userId.trim().toLowerCase();
+    return s.slots
+      .filter((x) => x.bookedBy === email || x.outreach?.email === email)
+      .sort((a, b) => a.start.localeCompare(b.start));
+  }
+  // The admin sees their own outreach diary; a candidate sees bookable time from the ordinary
+  // hosts (never the admin's private diary), plus any call they are personally on.
   const list =
-    u.role === "host"
+    u.role === "host" || u.role === "admin"
       ? s.slots.filter((x) => x.hostId === userId)
-      : s.slots.filter((x) => x.status === "open" || x.bookedBy === userId);
+      : s.slots.filter(
+          (x) =>
+            x.bookedBy === userId ||
+            x.bookedBy === u.email ||
+            (x.status === "open" && !isAdminDiary(s, x.hostId)),
+        );
   return [...list].sort((a, b) => a.start.localeCompare(b.start));
+}
+
+/** One person's diary as the admin sees it: their own slots, oldest first. */
+export function slotsForHost(s: DemoState, hostId: string): Slot[] {
+  return s.slots.filter((x) => x.hostId === hostId).sort((a, b) => a.start.localeCompare(b.start));
+}
+
+/** Every booking a candidate holds, oldest first. */
+export function slotsForGuest(s: DemoState, guestId: string): Slot[] {
+  return s.slots
+    .filter((x) => x.bookedBy === guestId)
+    .sort((a, b) => a.start.localeCompare(b.start));
 }

@@ -19,6 +19,9 @@ import {
   saveState,
   seedState,
   visibleSlots,
+  isAdminDiary,
+  slotsForGuest,
+  slotsForHost,
   hasPasskey,
   verifyPasskey,
   verifyPassword,
@@ -63,6 +66,8 @@ type Body = {
   typeId?: string;
   tz?: string;
   locale?: string;
+  /** Set when the admin books a screening call for a candidate who has no account yet. */
+  outreach?: { name: string; email: string; phone: string };
 };
 
 /** Who the demo login screen offers. Only this route exposes everyone at once, and only in this demo. */
@@ -110,7 +115,38 @@ export const handlers = [
   http.get(api("/api/slots"), ({ request }) => {
     // An admin may read anyone's slots; this never writes, so it isn't a mutate().
     const who = viewingAs(request) || uid(request);
-    return HttpResponse.json(visibleSlots(loadState(), who));
+    const s = loadState();
+    const me = s.users.find((u) => u.id === uid(request));
+    if (who !== uid(request)) {
+      // Viewing another person: their diary exactly as they would see it.
+      const target = s.users.find((u) => u.id === who);
+      if (!target) return HttpResponse.json({ error: "Unknown person" }, { status: 404 });
+      // Only the admin may look at their own outreach diary; nobody else is offered it.
+      if (isAdminDiary(s, who) && me?.role !== "admin")
+        return HttpResponse.json({ error: "That diary is private" }, { status: 403 });
+      return HttpResponse.json(
+        target.role === "host" || target.role === "admin"
+          ? slotsForHost(s, who)
+          : slotsForGuest(s, who),
+      );
+    }
+    return HttpResponse.json(visibleSlots(s, who));
+  }),
+  // Admin overview: everyone offering time, and every booking waiting on or past its slot.
+  http.get(api("/api/overview"), ({ request }) => {
+    const me = loadState().users.find((u) => u.id === uid(request));
+    if (me?.role !== "admin") return HttpResponse.json({ error: "Admins only" }, { status: 403 });
+    const s = loadState();
+    const guests = s.users.filter((u) => u.role === "guest");
+    const hosts = s.users
+      .filter((u) => u.role === "host" || u.role === "admin")
+      .map((host) => ({ host, slots: slotsForHost(s, host.id) }));
+    const bookings = s.slots
+      .filter((x) => !!x.bookedBy)
+      .map((slot) => ({ slot, guest: guests.find((g) => g.id === slot.bookedBy)! }))
+      .filter((b) => !!b.guest)
+      .sort((a, b) => a.slot.start.localeCompare(b.slot.start));
+    return HttpResponse.json({ guests, hosts, bookings });
   }),
   http.post(api("/api/slots"), async ({ request }) => {
     if (viewingAs(request))
@@ -126,9 +162,11 @@ export const handlers = [
       }),
     );
   }),
-  http.post(api("/api/slots/:id/book"), ({ request, params }) =>
-    readOnly(request, () => mutate((s) => bookSlot(s, uid(request), String(params["id"])))),
-  ),
+  http.post(api("/api/slots/:id/book"), async ({ request, params }) => {
+    const b = (await request.json().catch(() => ({}))) as Body;
+    // An admin books outreach calls on someone else's behalf; that is never a read-only view.
+    return mutate((s) => bookSlot(s, uid(request), String(params["id"]), b.outreach));
+  }),
   http.patch(api("/api/slots/:id"), async ({ request, params }) => {
     if (viewingAs(request))
       return HttpResponse.json(

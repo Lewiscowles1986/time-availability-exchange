@@ -4,6 +4,7 @@ import { CalendarClock, Plus, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
+import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import {
   Dialog,
@@ -45,12 +46,16 @@ import {
 
 const err = (e: unknown) => toast.error(e instanceof Error ? e.message : "Something went wrong");
 
-export function HostView() {
-  const { users, timezone, readOnly } = useCurrentUser();
+export function HostView({ booking = false }: { booking?: boolean }) {
+  const { users, timezone, readOnly, user } = useCurrentUser();
+  // The admin's diary is screening calls for outreach: open slots are booked for a candidate,
+  // not offered for anyone to take.
+  const outreach = user?.role === "admin";
   const { data: slots = [] } = useSlots();
   const { data: settings } = useSettings();
   const { data: org } = useOrgSettings();
   const [managing, setManaging] = useState<Slot | null>(null);
+  const [bookingSlot, setBooking] = useState<Slot | null>(null);
   const [creating, setCreating] = useState<string | null>(null);
   // Seven columns cannot be read on a phone, so small screens open on a single day.
   const [view, setView] = useState<CalView>(() =>
@@ -61,7 +66,12 @@ export function HostView() {
 
   const types = settings?.types ?? [];
   const typeName = (id?: string) => types.find((t) => t.id === id)?.name ?? "Availability";
-  const name = (id?: string) => users.find((u) => u.id === id)?.name ?? "—";
+  // Outreach bookings are held by email until the candidate has an account, so prefer their
+  // recorded name, then a known user, and only fall back to the raw value.
+  const name = (id?: string) => {
+    if (!id) return "—";
+    return users.find((u) => u.id === id)?.name ?? id;
+  };
   // Greyed out against the personal settings intersected with the org window, exactly as the API enforces it.
   // While an admin only views someone else's diary, every cell is blocked: they may look, not edit.
   const blocked = (a: string, b: string) =>
@@ -75,7 +85,7 @@ export function HostView() {
       <span className="block truncate font-medium">{typeName(s.typeId)}</span>
       <span className="block truncate opacity-80">
         {timeRange(s, timezone)}
-        {s.status === "booked" ? ` · ${name(s.bookedBy)}` : ""}
+        {s.status === "booked" ? ` · ${s.outreach?.name ?? name(s.bookedBy)}` : ""}
         {s.summary ? ` · ${s.summary}` : ""}
       </span>
     </>
@@ -93,7 +103,13 @@ export function HostView() {
         color={(s) => types.find((t) => t.id === s.typeId)?.color}
         blocked={blocked}
         onCreate={readOnly ? () => {} : setCreating}
-        onSelect={readOnly ? () => {} : (s) => s.status !== "cancelled" && setManaging(s)}
+        onSelect={
+          readOnly || (outreach && booking)
+            ? (s) => {
+                if (outreach && booking && s.status === "open") setBooking(s);
+              }
+            : (s) => s.status !== "cancelled" && setManaging(s)
+        }
         label={label}
       />
       <aside className="space-y-4">
@@ -196,6 +212,7 @@ export function HostView() {
         <CreateDialog start={creating} slots={slots} onClose={() => setCreating(null)} />
       )}
       {managing && <ManageDialog slot={managing} onClose={() => setManaging(null)} />}
+      {bookingSlot && <OutreachDialog slot={bookingSlot} onClose={() => setBooking(null)} />}
     </div>
   );
 }
@@ -434,6 +451,85 @@ function ManageDialog({ slot, onClose }: { slot: Slot; onClose: () => void }) {
             </>
           )}
         </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/**
+ * Booking a screening call on a candidate's behalf. This is also how a candidate with no
+ * account is added to the system: their name, email and phone are kept with the booking.
+ */
+function OutreachDialog({ slot, onClose }: { slot: Slot; onClose: () => void }) {
+  const { timezone } = useCurrentUser();
+  const { bookOutreach } = useSlotActions();
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [phone, setPhone] = useState("");
+
+  const save = (e: React.FormEvent) => {
+    e.preventDefault();
+    bookOutreach.mutate(
+      { slotId: slot.id, outreach: { name, email, phone } },
+      {
+        onSuccess: () => {
+          toast.success("Screening call booked");
+          onClose();
+        },
+        onError: err,
+      },
+    );
+  };
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent>
+        <form onSubmit={save} className="space-y-4">
+          <DialogHeader>
+            <DialogTitle>Book a screening call</DialogTitle>
+            <DialogDescription>
+              {fmtDay(slot.start, timezone)} · {timeRange(slot, timezone)}. Add the candidate's
+              details so they can be contacted about it.
+            </DialogDescription>
+          </DialogHeader>
+          <label className="block space-y-1 text-sm">
+            <span className="block font-medium">Candidate name</span>
+            <Input
+              name="outreach-name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              required
+            />
+          </label>
+          <label className="block space-y-1 text-sm">
+            <span className="block font-medium">Email</span>
+            <Input
+              name="outreach-email"
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              required
+            />
+          </label>
+          <label className="block space-y-1 text-sm">
+            <span className="block font-medium">Phone</span>
+            <Input
+              name="outreach-phone"
+              type="tel"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              required
+            />
+          </label>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={bookOutreach.isPending}>
+              <Plus /> Book call
+            </Button>
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   );

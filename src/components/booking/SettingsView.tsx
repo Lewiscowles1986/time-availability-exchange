@@ -123,7 +123,14 @@ function OrgWindowSection() {
 
 export function SettingsView() {
   const { isAdmin } = useCurrentUser();
-  if (isAdmin) return <OrgWindowSection />;
+  // An admin sets the org window and the types their screening calls use.
+  if (isAdmin)
+    return (
+      <div className="max-w-2xl space-y-8">
+        <OrgWindowSection />
+        <HostSettingsForm />
+      </div>
+    );
   return <HostSettingsForm />;
 }
 

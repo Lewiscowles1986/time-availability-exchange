@@ -107,6 +107,14 @@ export function useSlotActions() {
       mutationFn: (slotId: string) => post(`/api/slots/${slotId}/book`, {}),
       onSuccess: done,
     }),
+    /** Admin only: book a screening call for a candidate who has no account yet. */
+    bookOutreach: useMutation({
+      mutationFn: (b: {
+        slotId: string;
+        outreach: { name: string; email: string; phone: string };
+      }) => post(`/api/slots/${b.slotId}/book`, { outreach: b.outreach }),
+      onSuccess: () => qc.invalidateQueries(),
+    }),
     reschedule: useMutation({
       mutationFn: (b: { slotId: string; start: string; end: string }) =>
         post(`/api/slots/${b.slotId}`, { start: b.start, end: b.end, ...ctx() }, "PATCH"),
@@ -118,6 +126,21 @@ export function useSlotActions() {
       onSuccess: done,
     }),
   };
+}
+
+/** The admin's bird's-eye view: everyone offering time, and every booking in play. */
+export interface AdminOverview {
+  guests: User[];
+  hosts: { host: User; slots: Slot[] }[];
+  bookings: { slot: Slot; guest: User }[];
+}
+export function useAdminOverview() {
+  const { user } = useCurrentUser();
+  return useQuery({
+    queryKey: ["overview"],
+    queryFn: () => req<AdminOverview>("/api/overview", user?.id ?? ""),
+    enabled: user?.role === "admin",
+  });
 }
 
 /** Availability settings for a host (defaults to the signed-in user). */

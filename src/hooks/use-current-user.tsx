@@ -17,10 +17,7 @@ interface Ctx {
   account: User | undefined;
   /** The admin's "view as" target, when it differs from the account. */
   viewingAs: User | undefined;
-  /**
-   * True whenever the signed-in person cannot act on what is on screen: an admin only ever looks
-   * (at their own overview or someone else's diary), so nothing is ever offered or booked for them.
-   */
+  /** True only while viewing someone else's schedule: look, never change. */
   readOnly: boolean;
   /** Only the admin gets more than themselves back; anyone else only ever gets their own user. */
   users: User[];
@@ -90,7 +87,7 @@ export function CurrentUserProvider({ children }: { children: ReactNode }) {
         user,
         account,
         viewingAs,
-        readOnly: isAdmin,
+        readOnly: Boolean(viewingAs),
         users,
         isAdmin,
         ready: hydrated && !isLoading,

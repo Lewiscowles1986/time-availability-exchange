@@ -11,6 +11,8 @@ import {
   updateOrg,
   updateSettings,
   visibleSlots,
+  slotsForGuest,
+  slotsForHost,
   windowProblem,
   windowViolation,
   getSettings,
@@ -396,5 +398,107 @@ describe("no booking is ever left outside working hours", () => {
       if (slot.status === "cancelled") continue;
       expect(windowViolation(getSettings(s, slot.hostId), slot.start, slot.end, s.org)).toBeNull();
     }
+  });
+});
+
+describe("admin overview", () => {
+  it("an admin's diary is only screening calls, and only theirs", () => {
+    const s = seedState();
+    const diary = visibleSlots(s, "u-admin");
+    expect(diary.length).toBeGreaterThan(0);
+    expect(diary.every((x) => x.hostId === "u-admin")).toBe(true);
+    expect(diary.every((x) => x.typeId === "t-screening")).toBe(true);
+  });
+
+  it("exposes each host's and each guest's own diary", () => {
+    const s = seedState();
+    const mine = slotsForHost(s, "u-host-1");
+    expect(mine.length).toBeGreaterThan(0);
+    expect(mine.every((x) => x.hostId === "u-host-1")).toBe(true);
+    // Sorted for display.
+    const starts = mine.map((x) => x.start);
+    expect(starts).toEqual([...starts].sort((a, b) => a.localeCompare(b)));
+
+    const theirs = slotsForGuest(s, "u-guest-4");
+    expect(theirs.length).toBeGreaterThan(0);
+    expect(theirs.every((x) => x.bookedBy === "u-guest-4")).toBe(true);
+  });
+
+  it("counts what is waiting, upcoming, lapsed and cancelled", () => {
+    const s = seedState();
+    const now = Date.now();
+    const all = s.slots.filter((x) => !!x.bookedBy);
+    expect(all.some((x) => x.status === "cancelled")).toBe(true);
+    // The seed has open time to reserve and bookings still in the future.
+    expect(s.slots.some((x) => x.status === "open")).toBe(true);
+    expect(all.some((x) => x.status === "booked" && Date.parse(x.start) > now)).toBe(true);
+  });
+});
+
+describe("admin outreach diary", () => {
+  const contact = { name: "Ana Silva", email: "ana@example.com", phone: "+44 7700 900123" };
+
+  function withScreeningSlot(): DemoState {
+    const s = fixture();
+    s.slots.push({
+      id: "s-screen",
+      hostId: "u-admin",
+      start: "2030-01-09T10:00:00Z",
+      end: "2030-01-09T11:00:00Z",
+      status: "open",
+      typeId: "t-screening",
+    });
+    return s;
+  }
+
+  it("the admin may offer time, so their screening diary can exist", () => {
+    const s = withScreeningSlot();
+    expect(slotsForHost(s, "u-admin").map((x) => x.id)).toEqual(["s-screen"]);
+    expect(visibleSlots(s, "u-admin").map((x) => x.id)).toEqual(["s-screen"]);
+  });
+
+  it("candidates never see the admin's diary as bookable time", () => {
+    const s = withScreeningSlot();
+    const theirs = visibleSlots(s, "u-guest-1").map((x) => x.id);
+    expect(theirs).not.toContain("s-screen");
+  });
+
+  it("only the admin can book a slot for someone else, and it records their contact details", () => {
+    const s = withScreeningSlot();
+    expect(() => bookSlot(s, "u-guest-1", "s-screen", contact)).toThrow(/Only an admin/);
+    const booked = bookSlot(s, "u-admin", "s-screen", contact);
+    expect(booked.status).toBe("booked");
+    expect(booked.outreach).toEqual({
+      name: "Ana Silva",
+      email: "ana@example.com",
+      phone: "+44 7700 900123",
+    });
+  });
+
+  it("refuses outreach without a usable name, email or phone", () => {
+    const s = withScreeningSlot();
+    expect(() => bookSlot(s, "u-admin", "s-screen", { ...contact, name: " " })).toThrow(/name/);
+    expect(() => bookSlot(s, "u-admin", "s-screen", { ...contact, email: "nope" })).toThrow(
+      /email/,
+    );
+    expect(() => bookSlot(s, "u-admin", "s-screen", { ...contact, phone: "x" })).toThrow(/phone/);
+  });
+
+  it("the candidate whose call it is can still see it", () => {
+    const s = withScreeningSlot();
+    bookSlot(s, "u-admin", "s-screen", contact);
+    expect(visibleSlots(s, "ana@example.com").map((x) => x.id)).toEqual(["s-screen"]);
+    // But it is not offered to any other candidate.
+    expect(visibleSlots(s, "u-guest-1").map((x) => x.id)).not.toContain("s-screen");
+  });
+
+  it("an admin's default availability is screening calls", () => {
+    const s = seedState();
+    expect(getSettings(s, "u-admin").types.map((t) => t.id)).toEqual(["t-screening"]);
+    expect(getSettings(s, "u-host-1").types.map((t) => t.id)).toEqual([
+      "t-mentoring",
+      "t-interview",
+      "t-office",
+    ]);
   });
 });
