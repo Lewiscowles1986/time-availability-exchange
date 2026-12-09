@@ -9,6 +9,8 @@ export interface User {
   position: string;
   /** Where the demo person is based; shown on the demo login screen. */
   location?: string;
+  /** Contact number, captured when a candidate is added through outreach. */
+  phone?: string;
   /** For guests: an employee booking mentoring/office hours, or an interview candidate. */
   kind?: "employee" | "candidate";
   role: Role;
@@ -26,7 +28,7 @@ export interface DemoCredential {
   passkey?: boolean;
 }
 
-const DEMO_PASSWORD = "demo-password";
+export const DEMO_PASSWORD = "demo-password";
 
 export const DEMO_CREDENTIALS: DemoCredential[] = [
   // The admin signs in with a passkey as well as a password.
@@ -204,11 +206,12 @@ export function windowProblem(
 /**
  * Bumped whenever the demo data shape changes (v2: admin role, organisation window,
  * weekday-only sample data; v3: employees vs interview candidates, named rounds; v4: a
- * `kind` on each guest and a `summary` on bookings; v5: the admin's screening diary), so a
+ * `kind` on each guest and a `summary` on bookings; v5: the admin's screening diary; v6: outreach
+ * adds the candidate to the system), so a
  * browser holding an older demo state reseeds instead of showing data that no longer
  * matches the code.
  */
-export const STATE_VERSION = 5;
+export const STATE_VERSION = 6;
 
 export interface DemoState {
   version: number;
@@ -730,12 +733,42 @@ export function bookSlot(
     if (!EMAIL.test(email)) throw new RuleError("That email address doesn't look right", 400);
     if (!/^[\d+()\s-]{6,}$/.test(phone))
       throw new RuleError("That phone number doesn't look right", 400);
-    if (s.slots.some((x) => x.bookedBy === email))
+    if (s.slots.some((x) => x.bookedBy === email || x.outreach?.email === email))
       throw new RuleError("That candidate already has an appointment", 409);
+
+    // Outreach is how someone joins: the call adds them to the system as a candidate.
+    let guest = s.users.find((u) => u.email.toLowerCase() === email);
+    if (!guest) {
+      const base =
+        email
+          .split("@")[0]
+          ?.replace(/[^a-z0-9]+/gi, "-")
+          .toLowerCase() || "candidate";
+      const taken = new Set(s.users.map((u) => u.id));
+      let id = `u-${base}`;
+      for (let i = 2; taken.has(id); i++) id = `u-${base}-${i}`;
+      guest = {
+        id,
+        name,
+        email,
+        position: "Outreach candidate",
+        phone,
+        kind: "candidate",
+        role: "guest",
+      };
+      s.users.push(guest);
+      // Demo-only: every demo account shares one password, so the candidate can sign in.
+      if (!DEMO_CREDENTIALS.some((c) => c.userId === guest!.id))
+        DEMO_CREDENTIALS.push({ userId: guest.id, password: DEMO_PASSWORD });
+    } else {
+      guest.phone = phone;
+      guest.kind ??= "candidate";
+    }
+
     slot.status = "booked";
-    // Booked by email until they have an account of their own.
-    slot.bookedBy = email;
+    slot.bookedBy = guest.id;
     slot.outreach = { name, email, phone };
+    slot.summary = "Screening call · candidate outreach";
     return slot;
   }
 
@@ -794,9 +827,10 @@ export function visibleSlots(s: DemoState, userId: string): Slot[] {
   // the call they are personally on.
   const u = s.users.find((x) => x.id === userId) ?? s.users.find((x) => x.email === userId);
   if (!u) {
+    // No account at all (e.g. a bare email): only the call recorded against it.
     const email = userId.trim().toLowerCase();
     return s.slots
-      .filter((x) => x.bookedBy === email || x.outreach?.email === email)
+      .filter((x) => x.outreach?.email === email)
       .sort((a, b) => a.start.localeCompare(b.start));
   }
   // The admin sees their own outreach diary; a candidate sees bookable time from the ordinary
@@ -806,8 +840,9 @@ export function visibleSlots(s: DemoState, userId: string): Slot[] {
       ? s.slots.filter((x) => x.hostId === userId)
       : s.slots.filter(
           (x) =>
-            x.bookedBy === userId ||
+            x.bookedBy === u.id ||
             x.bookedBy === u.email ||
+            x.outreach?.email === u.email ||
             (x.status === "open" && !isAdminDiary(s, x.hostId)),
         );
   return [...list].sort((a, b) => a.start.localeCompare(b.start));

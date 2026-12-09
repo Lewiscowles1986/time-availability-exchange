@@ -51,7 +51,7 @@ Signed out, `/` is a short introduction with links into two ways to explore:
 
 | Route | What it is |
 | --- | --- |
-| `/sign-in` | A sign-in form: email + password, or a fake passkey prompt for accounts that have one. Checked by the MSW-only `POST /api/demo/login`. |
+| `/sign-in` | A sign-in form: email + password, or a fake passkey prompt for accounts that have one. Checked by the MSW-only `POST /api/demo/login`. Candidates added through outreach can use it with `demo-password`. |
 | `/demo` | A one-click persona picker — jump straight into anyone's diary, no form. |
 | `/login` | Alias for `/sign-in` so older links still work. |
 

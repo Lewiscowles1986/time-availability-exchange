@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_ORG,
+  DEMO_CREDENTIALS,
+  DEMO_PASSWORD,
   DEFAULT_TYPES,
   bookSlot,
   cancelSlot,
@@ -10,6 +12,7 @@ import {
   seedState,
   updateOrg,
   updateSettings,
+  verifyPassword,
   visibleSlots,
   slotsForGuest,
   slotsForHost,
@@ -487,7 +490,11 @@ describe("admin outreach diary", () => {
   it("the candidate whose call it is can still see it", () => {
     const s = withScreeningSlot();
     bookSlot(s, "u-admin", "s-screen", contact);
-    expect(visibleSlots(s, "ana@example.com").map((x) => x.id)).toEqual(["s-screen"]);
+    // She sees the call she is on, plus ordinary bookable time from the hosts — never the
+    // admin's other screening slots.
+    const hers = visibleSlots(s, "ana@example.com").map((x) => x.id);
+    expect(hers).toContain("s-screen");
+    expect(hers).toContain("s-open");
     // But it is not offered to any other candidate.
     expect(visibleSlots(s, "u-guest-1").map((x) => x.id)).not.toContain("s-screen");
   });
@@ -500,5 +507,70 @@ describe("admin outreach diary", () => {
       "t-interview",
       "t-office",
     ]);
+  });
+});
+
+describe("outreach brings a candidate into the system", () => {
+  const contact = { name: "Ana Silva", email: "ana@example.com", phone: "+44 7700 900123" };
+  function screening() {
+    const s = fixture();
+    s.slots.push({
+      id: "s-screen",
+      hostId: "u-admin",
+      start: "2030-01-09T10:00:00Z",
+      end: "2030-01-09T11:00:00Z",
+      status: "open",
+      typeId: "t-screening",
+    });
+    return s;
+  }
+
+  it("adds a new candidate account the admin can then see", () => {
+    const s = screening();
+    const before = s.users.length;
+    const booked = bookSlot(s, "u-admin", "s-screen", contact);
+
+    expect(s.users.length).toBe(before + 1);
+    const added = s.users.find((u) => u.email === "ana@example.com")!;
+    expect(added).toMatchObject({
+      name: "Ana Silva",
+      email: "ana@example.com",
+      phone: "+44 7700 900123",
+      role: "guest",
+      kind: "candidate",
+    });
+    // The booking now belongs to that account, not to a bare email.
+    expect(booked.bookedBy).toBe(added.id);
+    expect(visibleSlots(s, added.id).map((x) => x.id)).toContain("s-screen");
+  });
+
+  it("gives the new candidate a demo credential so they can sign in", () => {
+    const s = screening();
+    bookSlot(s, "u-admin", "s-screen", contact);
+    const added = s.users.find((u) => u.email === "ana@example.com")!;
+    const cred = DEMO_CREDENTIALS.find((c) => c.userId === added.id);
+    expect(cred?.password).toBe(DEMO_PASSWORD);
+    expect(verifyPassword(s.users, "ana@example.com", DEMO_PASSWORD)).toMatchObject({
+      user: { id: added.id },
+    });
+  });
+
+  it("generates a unique id even when the email local part is already taken", () => {
+    const s = screening();
+    // u-guest-1 is minh.anh@time-coordinator.demo; reuse that local part on another domain.
+    bookSlot(s, "u-admin", "s-screen", { ...contact, email: "minh.anh@example.com" });
+    const added = s.users.find((u) => u.email === "minh.anh@example.com")!;
+    expect(added.id).not.toBe("u-guest-1");
+    expect(s.users.filter((u) => u.id === added.id)).toHaveLength(1);
+  });
+
+  it("reuses an existing account instead of creating a duplicate", () => {
+    const s = screening();
+    const before = s.users.length;
+    bookSlot(s, "u-admin", "s-screen", { ...contact, email: "ben@time-coordinator.demo" });
+    expect(s.users.length).toBe(before);
+    expect(s.users.find((u) => u.email === "ben@time-coordinator.demo")?.phone).toBe(
+      "+44 7700 900123",
+    );
   });
 });

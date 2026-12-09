@@ -1,5 +1,6 @@
 import { useMemo } from "react";
-import { CalendarClock, CalendarX, Clock, Inbox, Users } from "lucide-react";
+import { CalendarClock, CalendarX, Clock, Inbox, PhoneCall, Users } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import type { Slot, User } from "@/mocks/db";
 import { useAdminOverview } from "@/lib/api";
 import { fmtDay, fmtTime } from "@/lib/time";
@@ -8,13 +9,17 @@ import { fmtDay, fmtTime } from "@/lib/time";
  * The admin's landing page. An admin has no diary of their own — they watch the queue:
  * who is waiting for a slot, and which of the offered time has already lapsed.
  */
-export function AdminView() {
+export function AdminView({ onOpenDiary }: { onOpenDiary?: () => void } = {}) {
   const { data, isLoading } = useAdminOverview();
   const now = Date.now();
 
   const summary = useMemo(() => {
     const bookings = data?.bookings ?? [];
     const open = (data?.hosts ?? []).flatMap((h) => h.slots).filter((s) => s.status === "open");
+    const screening = (data?.hosts ?? [])
+      .filter((h) => h.host.role === "admin")
+      .flatMap((h) => h.slots)
+      .filter((s) => s.status === "open" && s.typeId === "t-screening");
     const upcoming = bookings.filter(
       (b) => Date.parse(b.slot.start) >= now && b.slot.status !== "cancelled",
     );
@@ -22,7 +27,7 @@ export function AdminView() {
       (b) => Date.parse(b.slot.end) < now && b.slot.status !== "cancelled",
     );
     const cancelled = bookings.filter((b) => b.slot.status === "cancelled");
-    return { open, upcoming, lapsed, cancelled };
+    return { open, screening, upcoming, lapsed, cancelled };
   }, [data, now]);
 
   if (isLoading) return <p className="text-muted-foreground">Loading the overview…</p>;
@@ -30,6 +35,25 @@ export function AdminView() {
 
   return (
     <div className="space-y-6">
+      {/* Outreach is how a candidate with no account joins: the admin books a screening call. */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/30 bg-accent px-4 py-3">
+        <div className="min-w-0">
+          <p className="font-medium text-accent-foreground">Bring a candidate in</p>
+          <p className="text-sm text-accent-foreground/80">
+            {summary.screening.length === 0
+              ? "Open a screening slot in your diary to book a candidate in."
+              : summary.screening.length === 1
+                ? "Book your open screening call and capture their name, email and phone."
+                : `Book one of your ${summary.screening.length} open screening calls and capture their name, email and phone.`}
+          </p>
+        </div>
+        {onOpenDiary && (
+          <Button size="sm" variant="outline" onClick={onOpenDiary}>
+            <PhoneCall /> Open screening diary
+          </Button>
+        )}
+      </div>
+
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <Stat
           icon={Inbox}
@@ -100,6 +124,7 @@ export function AdminView() {
                   <span className="text-sm font-normal text-muted-foreground">
                     · {guest.position}
                     {guest.location ? ` · ${guest.location}` : ""}
+                    {guest.phone ? ` · ${guest.phone}` : ""}
                   </span>
                 </p>
                 {mine.length === 0 ? (

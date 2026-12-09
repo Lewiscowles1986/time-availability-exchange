@@ -34,7 +34,11 @@ export function AdminHome() {
           <CalendarDays /> My screening diary
         </Button>
       </div>
-      {tab === "overview" ? <AdminView /> : <HostView booking />}
+      {tab === "overview" ? (
+        <AdminView onOpenDiary={() => setTab("diary")} />
+      ) : (
+        <HostView booking />
+      )}
     </div>
   );
 }
