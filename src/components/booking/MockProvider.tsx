@@ -22,6 +22,11 @@ export function MockProvider({ children }: { children: ReactNode }) {
         .then(() => setReady(true)),
     );
   }, []);
-  if (!ready) return <div className="flex min-h-screen items-center justify-center text-muted-foreground">Starting demo…</div>;
+  if (!ready)
+    return (
+      <div className="flex min-h-screen items-center justify-center text-muted-foreground">
+        Starting demo…
+      </div>
+    );
   return <>{children}</>;
 }

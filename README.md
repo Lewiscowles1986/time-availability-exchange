@@ -45,6 +45,40 @@ npm run preview:static        # serve dist/client locally
 `localStorage` is namespaced by the MD5 of that sub-path, so `/`, `/repo/` and each
 `/repo/preview-builds/<branch>/` preview keep separate demo state on one origin.
 
+## Demo login and data
+
+Signed out, `/` is a short introduction with links into two ways to explore:
+
+| Route | What it is |
+| --- | --- |
+| `/sign-in` | A sign-in form: email + password, or a fake passkey prompt for accounts that have one. Checked by the MSW-only `POST /api/demo/login`. Candidates added through outreach can use it with `demo-password`. |
+| `/demo` | A one-click persona picker — jump straight into anyone's diary, no form. |
+| `/login` | Alias for `/sign-in` so older links still work. |
+
+Every demo account uses the password `demo-password` (e.g. `admin@example.com`). The admin and
+Maya Chen also accept the passkey option. These credentials are demo fixtures in
+[`src/mocks/db.ts`](./src/mocks/db.ts), not a security boundary.
+
+- `admin@example.com` — the admin. Signs in by password or passkey. Sees everyone, can **view as**
+  any person (their account stays their own), sets the organisation window, and is always
+  read-only: an admin looks at schedules, never offers or books time. Their home page is an
+  **overview** rather than a diary: how much time is waiting to be booked, which bookings are
+  upcoming or lapsed, and each candidate's queue. Their screening calls default to **15-minute**
+  slots (each person can change their own default length in Settings).
+- Two people offering availability (hosts).
+- Employees from Vietnam, the UK and Germany who book **mentoring and office hours**.
+- Interview candidates from France, Italy, Estonia and Vietnam who book **named interview
+  rounds** ("Interview · Technical interview (round 2 of 3)"), in order and weeks apart.
+
+The seed is about three months of weekday-only interviews plus some cancellations. The
+organisation window defaults to 09:00–17:00, Monday–Friday; people can narrow their own hours and
+days inside it, but never widen them, and no change is accepted that would leave an existing
+booking outside the window.
+
+`public/empty-state.json` is a ready-made empty demo state (the admin and the hosts, no slots).
+Use **Blank example** in the header to load it when you want a clean slate without hunting for a
+file.
+
 ## Built with
 
 - TanStack Start

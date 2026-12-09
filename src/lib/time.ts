@@ -14,12 +14,19 @@ export const TIMEZONES = [
 ];
 
 export function fmtDay(iso: string, tz: string) {
-  return new Intl.DateTimeFormat("en-GB", { timeZone: tz, weekday: "long", day: "numeric", month: "long" }).format(
-    new Date(iso),
-  );
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: tz,
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+  }).format(new Date(iso));
 }
 export function fmtTime(iso: string, tz: string) {
-  return new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", minute: "2-digit" }).format(new Date(iso));
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: tz,
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(iso));
 }
 export function dayKey(iso: string, tz: string) {
   return new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(new Date(iso));
@@ -37,7 +44,14 @@ function tzOffsetMs(date: Date, tz: string) {
     second: "2-digit",
   }).formatToParts(date);
   const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
-  const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second"));
+  const asUtc = Date.UTC(
+    get("year"),
+    get("month") - 1,
+    get("day"),
+    get("hour"),
+    get("minute"),
+    get("second"),
+  );
   return asUtc - date.getTime();
 }
 
@@ -113,5 +127,7 @@ export function minutesOfDay(iso: string, tz: string) {
   return Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
 }
 export function fmtKey(key: string, opts: Intl.DateTimeFormatOptions) {
-  return new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", ...opts }).format(new Date(parseKey(key)));
+  return new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", ...opts }).format(
+    new Date(parseKey(key)),
+  );
 }

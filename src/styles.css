@@ -30,6 +30,8 @@
  */
 
 @theme inline {
+  /* Week and month calendars need ~440px to show seven readable columns. */
+  --breakpoint-cal: 440px;
   --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
   --font-display: "Fraunces", Georgia, serif;
   --radius-sm: calc(var(--radius) - 4px);

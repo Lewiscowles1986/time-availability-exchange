@@ -1,0 +1,22 @@
+{
+  "name": "time-coordinator-api",
+  "main": "src/worker.ts",
+  "compatibility_date": "2025-01-01",
+  "assets": {
+    "directory": "./public"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "time-coordinator",
+      "database_id": "test-id",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "ALLOWED_ORIGINS": "",
+    "SEED_ON_FIRST_REQUEST": "1",
+    "CLIENT_ID": "time-coordinator",
+    "SCRYPT_N": "4096"
+  }
+}
