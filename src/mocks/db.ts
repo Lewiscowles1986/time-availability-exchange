@@ -1,4 +1,5 @@
 // Demo "database": pure rule functions over a JSON state, persisted in localStorage.
+import { storageKey } from "@/lib/storage";
 import { addDays, dayKey, isoToLocalInput, localInputToIso } from "@/lib/time";
 export type Role = "host" | "guest";
 export interface User {
@@ -158,7 +159,8 @@ function checkAvailabilityRules(s: DemoState, hostId: string, start: string, end
     throw new RuleError(`That's over your ${t.hardHours}h hard cap for ${t.name} this week`, 409);
 }
 
-export const STORAGE_KEY = "time-coordinator.demo.state";
+/** Scoped to the deployment sub-path, so previews and project sites never share state. */
+export const STORAGE_KEY = storageKey("demo.state");
 
 export class RuleError extends Error {
   constructor(

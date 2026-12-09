@@ -1,3 +1,8 @@
+import { appBasePath } from "./storage";
+
+// "/" at the origin root, "/repo/" for a sub-path deployment — never a doubled slash.
+const homeUrl = appBasePath === "/" ? "/" : `${appBasePath}/`;
+
 export function renderErrorPage(): string {
   return `<!doctype html>
 <html lang="en">
@@ -22,7 +27,7 @@ export function renderErrorPage(): string {
       <p>Something went wrong on our end. You can try refreshing or head back home.</p>
       <div class="actions">
         <button class="primary" onclick="location.reload()">Try again</button>
-        <a class="secondary" href="/">Go home</a>
+        <a class="secondary" href="${homeUrl}">Go home</a>
       </div>
     </div>
   </body>
