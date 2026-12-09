@@ -3,23 +3,34 @@ import { http, HttpResponse } from "msw";
 // Absolute API URLs respect the subpath the app is served from (GitHub Pages).
 const api = (path: string) => `${import.meta.env.BASE_URL.replace(/\/$/, "")}${path}`;
 import {
+  DEFAULT_ORG,
   RuleError,
   bookSlot,
   cancelSlot,
   getSettings,
+  updateOrg,
   updateSettings,
   type HostSettings,
+  type OrgSettings,
+  STATE_VERSION,
   loadState,
   offerSlot,
   rescheduleSlot,
   saveState,
   seedState,
   visibleSlots,
+  hasPasskey,
+  verifyPasskey,
+  verifyPassword,
   type DemoState,
 } from "./db";
 
 function uid(req: Request) {
   return req.headers.get("x-user-id") ?? "";
+}
+/** Set only when an admin is looking at someone else's diary. Such a request may only read. */
+function viewingAs(req: Request) {
+  return req.headers.get("x-viewing-as") ?? "";
 }
 
 async function mutate<T>(fn: (s: DemoState) => T) {
@@ -29,33 +40,141 @@ async function mutate<T>(fn: (s: DemoState) => T) {
     saveState(s);
     return HttpResponse.json(out as object);
   } catch (e) {
-    if (e instanceof RuleError) return HttpResponse.json({ error: e.message }, { status: e.status });
+    if (e instanceof RuleError)
+      return HttpResponse.json({ error: e.message }, { status: e.status });
     throw e;
   }
 }
 
-type Body = { start?: string; end?: string; reason?: string; typeId?: string; tz?: string; locale?: string };
+/** Writes are never allowed while an admin is only viewing someone else's diary. */
+function readOnly<T>(req: Request, fn: () => T) {
+  if (viewingAs(req))
+    return HttpResponse.json(
+      { error: "An admin can view this schedule, but not change it" },
+      { status: 403 },
+    );
+  return fn();
+}
+
+type Body = {
+  start?: string;
+  end?: string;
+  reason?: string;
+  typeId?: string;
+  tz?: string;
+  locale?: string;
+};
+
+/** Who the demo login screen offers. Only this route exposes everyone at once, and only in this demo. */
+export const demoCandidates = () =>
+  loadState().users.map((u) => ({
+    id: u.id,
+    name: u.name,
+    email: u.email,
+    position: u.position,
+    location: u.location ?? "",
+    kind: u.kind ?? null,
+    passkey: hasPasskey(u.id),
+    role: u.role,
+  }));
 
 export const handlers = [
-  http.get(api("/api/users"), () => HttpResponse.json(loadState().users)),
-  http.get(api("/api/slots"), ({ request }) => mutate((s) => visibleSlots(s, uid(request)))),
+  // The admin sees every person in the picker; everyone else only ever gets themselves back.
+  http.get(api("/api/users"), ({ request }) => {
+    const s = loadState();
+    const me = s.users.find((u) => u.id === uid(request));
+    const visible = !me || me.role === "admin" ? s.users : s.users.filter((u) => u.id === me.id);
+    return HttpResponse.json(visible);
+  }),
+  // Demo-only: the people the fake login screen offers. Never used for display elsewhere.
+  http.get(api("/api/demo/candidates"), () => HttpResponse.json(demoCandidates())),
+  // Demo sign-in. Not real auth: it only checks the demo password from db.ts, or a fake passkey.
+  http.post(api("/api/demo/login"), async ({ request }) => {
+    const body = (await request.json()) as {
+      username?: string;
+      password?: string;
+      passkeyUserId?: string;
+    };
+    const users = loadState().users;
+    if (body.passkeyUserId) {
+      const result = verifyPasskey(users, body.passkeyUserId);
+      return "error" in result
+        ? HttpResponse.json({ error: result.error }, { status: 401 })
+        : HttpResponse.json(result.user);
+    }
+    const result = verifyPassword(users, body.username ?? "", body.password ?? "");
+    return "error" in result
+      ? HttpResponse.json({ error: result.error }, { status: 401 })
+      : HttpResponse.json(result.user);
+  }),
+  http.get(api("/api/slots"), ({ request }) => {
+    // An admin may read anyone's slots; this never writes, so it isn't a mutate().
+    const who = viewingAs(request) || uid(request);
+    return HttpResponse.json(visibleSlots(loadState(), who));
+  }),
   http.post(api("/api/slots"), async ({ request }) => {
+    if (viewingAs(request))
+      return HttpResponse.json(
+        { error: "An admin can view this schedule, but not change it" },
+        { status: 403 },
+      );
     const b = (await request.json()) as Body;
-    return mutate((s) => offerSlot(s, uid(request), b.start ?? "", b.end ?? "", b.typeId, Date.now(), { tz: b.tz, locale: b.locale }));
+    return mutate((s) =>
+      offerSlot(s, uid(request), b.start ?? "", b.end ?? "", b.typeId, Date.now(), {
+        tz: b.tz,
+        locale: b.locale,
+      }),
+    );
   }),
   http.post(api("/api/slots/:id/book"), ({ request, params }) =>
-    mutate((s) => bookSlot(s, uid(request), String(params["id"]))),
+    readOnly(request, () => mutate((s) => bookSlot(s, uid(request), String(params["id"])))),
   ),
   http.patch(api("/api/slots/:id"), async ({ request, params }) => {
+    if (viewingAs(request))
+      return HttpResponse.json(
+        { error: "An admin can view this schedule, but not change it" },
+        { status: 403 },
+      );
     const b = (await request.json()) as Body;
-    return mutate((s) => rescheduleSlot(s, uid(request), String(params["id"]), b.start ?? "", b.end ?? "", Date.now(), { tz: b.tz, locale: b.locale }));
+    return mutate((s) =>
+      rescheduleSlot(
+        s,
+        uid(request),
+        String(params["id"]),
+        b.start ?? "",
+        b.end ?? "",
+        Date.now(),
+        { tz: b.tz, locale: b.locale },
+      ),
+    );
   }),
   http.post(api("/api/slots/:id/cancel"), async ({ request, params }) => {
+    if (viewingAs(request))
+      return HttpResponse.json(
+        { error: "An admin can view this schedule, but not change it" },
+        { status: 403 },
+      );
     const b = (await request.json()) as Body;
     return mutate((s) => cancelSlot(s, uid(request), String(params["id"]), b.reason));
   }),
-  http.get(api("/api/settings/:userId"), ({ params }) => HttpResponse.json(getSettings(loadState(), String(params["userId"])))),
+  http.get(api("/api/settings/:userId"), ({ params }) =>
+    HttpResponse.json(getSettings(loadState(), String(params["userId"]))),
+  ),
+  // The effective org window every person's availability is checked against.
+  http.get(api("/api/org"), () => {
+    const s = loadState();
+    return HttpResponse.json(s.org ?? DEFAULT_ORG);
+  }),
+  http.put(api("/api/org"), async ({ request }) => {
+    const b = (await request.json()) as OrgSettings;
+    return mutate((s) => updateOrg(s, uid(request), b));
+  }),
   http.put(api("/api/settings"), async ({ request }) => {
+    if (viewingAs(request))
+      return HttpResponse.json(
+        { error: "An admin can view this schedule, but not change it" },
+        { status: 403 },
+      );
     const b = (await request.json()) as HostSettings;
     return mutate((s) => updateSettings(s, uid(request), b));
   }),
@@ -63,7 +182,7 @@ export const handlers = [
   http.get(api("/api/state"), () => HttpResponse.json(loadState())),
   http.put(api("/api/state"), async ({ request }) => {
     const next = (await request.json()) as DemoState;
-    if (next?.version !== 1 || !Array.isArray(next.slots) || !Array.isArray(next.users))
+    if (next?.version !== STATE_VERSION || !Array.isArray(next.slots) || !Array.isArray(next.users))
       return HttpResponse.json({ error: "Not a valid demo state file" }, { status: 400 });
     saveState(next);
     return HttpResponse.json(next);

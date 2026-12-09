@@ -6,7 +6,13 @@ const HEX = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i;
 export function parseHex(hex: string): [number, number, number] | null {
   const raw = HEX.exec(hex.trim())?.[1];
   if (!raw) return null;
-  const h = raw.length === 3 ? raw.split("").map((c) => c + c).join("") : raw;
+  const h =
+    raw.length === 3
+      ? raw
+          .split("")
+          .map((c) => c + c)
+          .join("")
+      : raw;
   return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
 }
 

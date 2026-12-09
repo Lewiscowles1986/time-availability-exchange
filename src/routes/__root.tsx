@@ -4,6 +4,7 @@ import {
   Link,
   createRootRouteWithContext,
   useRouter,
+  useRouterState,
   HeadContent,
   Scripts,
   type ErrorComponentProps,
@@ -12,9 +13,10 @@ import { useEffect, type ReactNode } from "react";
 
 import { Toaster } from "@/components/ui/sonner";
 import { AppHeader } from "@/components/booking/AppHeader";
+import { Home } from "@/components/booking/Home";
 import { MockProvider } from "@/components/booking/MockProvider";
 import { PreviewBanner } from "@/components/booking/PreviewBanner";
-import { CurrentUserProvider } from "@/hooks/use-current-user";
+import { CurrentUserProvider, useCurrentUser } from "@/hooks/use-current-user";
 import appCss from "../styles.css?url";
 import { reportLovableError } from "../lib/lovable-error-reporting";
 
@@ -138,12 +140,40 @@ function RootComponent() {
       {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
       <MockProvider>
         <CurrentUserProvider>
-          <PreviewBanner />
-          <AppHeader />
-          <Outlet />
+          <SignedIn />
         </CurrentUserProvider>
       </MockProvider>
       <Toaster />
     </QueryClientProvider>
+  );
+}
+
+/**
+ * The gate. `/sign-in` (the form) and `/demo` (the picker) are their own screens, with no header;
+ * every other page needs a person — signed out, `/` is the home screen and anything else sends the
+ * visitor back to it. Signed in, `/` is the calendar and the header and banner appear.
+ */
+function SignedIn() {
+  const { user } = useCurrentUser();
+  const router = useRouter();
+  const path = useRouterState({ select: (s) => s.location.pathname });
+  // Ignore any deployment sub-path, so this works both at "/" and under GitHub Pages.
+  const route = `/${(path.split("/").filter(Boolean).pop() ?? "").toLowerCase()}`;
+  const standalone = route === "/sign-in" || route === "/demo";
+  const publicHome = route === "/" || standalone;
+
+  useEffect(() => {
+    if (!user && !publicHome) void router.navigate({ to: "/", replace: true });
+  }, [user, publicHome, router]);
+
+  // The sign-in and picker screens are complete on their own, signed in or not.
+  if (standalone) return <Outlet />;
+  if (!user) return <Home />;
+  return (
+    <>
+      <PreviewBanner />
+      <AppHeader />
+      <Outlet />
+    </>
   );
 }

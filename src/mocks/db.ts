@@ -1,13 +1,74 @@
 // Demo "database": pure rule functions over a JSON state, persisted in localStorage.
 import { storageKey } from "@/lib/storage";
-import { addDays, dayKey, isoToLocalInput, localInputToIso } from "@/lib/time";
-export type Role = "host" | "guest";
+import { addDays, dayKey, isoToLocalInput, localInputToIso, todayKey } from "@/lib/time";
+export type Role = "admin" | "host" | "guest";
 export interface User {
   id: string;
   name: string;
   email: string;
   position: string;
+  /** Where the demo person is based; shown on the demo login screen. */
+  location?: string;
+  /** For guests: an employee booking mentoring/office hours, or an interview candidate. */
+  kind?: "employee" | "candidate";
   role: Role;
+}
+
+/**
+ * Demo-only credentials. These exist so the sign-in screen has something to check; they are
+ * NOT a security boundary and must never be reused for a real account.
+ */
+export interface DemoCredential {
+  userId: string;
+  /** The password the demo accepts. Everyone may also sign in with their passkey. */
+  password: string;
+  /** Whether this person has a (fake) passkey registered. */
+  passkey?: boolean;
+}
+
+const DEMO_PASSWORD = "demo-password";
+
+export const DEMO_CREDENTIALS: DemoCredential[] = [
+  // The admin signs in with a passkey as well as a password.
+  { userId: "u-admin", password: DEMO_PASSWORD, passkey: true },
+  { userId: "u-host-1", password: DEMO_PASSWORD, passkey: true },
+  { userId: "u-host-2", password: DEMO_PASSWORD },
+  ...[
+    "u-guest-1",
+    "u-guest-2",
+    "u-guest-3",
+    "u-guest-4",
+    "u-guest-5",
+    "u-guest-6",
+    "u-guest-7",
+  ].map((userId) => ({ userId, password: DEMO_PASSWORD })),
+];
+
+/** The signed-in person for a username + password, or a reason it failed. */
+export function verifyPassword(
+  users: User[],
+  username: string,
+  password: string,
+): { user: User } | { error: string } {
+  const wanted = username.trim().toLowerCase();
+  const user = users.find((u) => u.email.toLowerCase() === wanted || u.id.toLowerCase() === wanted);
+  // Same message either way, so the demo doesn't reveal which accounts exist.
+  if (!user || DEMO_CREDENTIALS.find((c) => c.userId === user.id)?.password !== password)
+    return { error: "That username and password don't match a demo account" };
+  return { user };
+}
+
+/** The signed-in person for a (fake) passkey assertion, or a reason it failed. */
+export function verifyPasskey(users: User[], userId: string): { user: User } | { error: string } {
+  const user = users.find((u) => u.id === userId);
+  if (!user || !DEMO_CREDENTIALS.find((c) => c.userId === userId)?.passkey)
+    return { error: "That account has no passkey registered" };
+  return { user };
+}
+
+/** Whether a person can use a passkey, so the sign-in screen only offers it where it applies. */
+export function hasPasskey(userId: string): boolean {
+  return DEMO_CREDENTIALS.some((c) => c.userId === userId && c.passkey);
 }
 export type SlotStatus = "open" | "booked" | "cancelled";
 export interface Slot {
@@ -18,6 +79,8 @@ export interface Slot {
   status: SlotStatus;
   bookedBy?: string;
   cancelReason?: string;
+  /** What this booking is for, e.g. "Interview · Technical interview (round 2 of 3)". */
+  summary?: string;
   rescheduledFrom?: string;
   typeId?: string;
   /** Debug metadata: the timezone and locale the author's browser used when the times were entered. Times themselves are always UTC. */
@@ -57,36 +120,98 @@ export interface HostSettings {
   /** Days of the week availability can be added: 0 = Sunday … 6 = Saturday. */
   workDays?: number[];
 }
-export const DEFAULT_WORK = { timezone: "UTC", workStart: "09:00", workEnd: "17:00", workDays: [1, 2, 3, 4, 5] };
+/** Org-wide window. Personal settings may narrow it, never widen it. Defaults to 9–5, Monday to Friday. */
+export interface OrgSettings {
+  workStart: string;
+  workEnd: string;
+  workDays: number[];
+}
+export const DEFAULT_ORG: OrgSettings = {
+  workStart: "09:00",
+  workEnd: "17:00",
+  workDays: [1, 2, 3, 4, 5],
+};
+export const DEFAULT_WORK = {
+  timezone: "UTC",
+  workStart: DEFAULT_ORG.workStart,
+  workEnd: DEFAULT_ORG.workEnd,
+  workDays: [...DEFAULT_ORG.workDays],
+};
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 const mins = (hhmm: string) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
+const orgOf = (s: DemoState): OrgSettings => s.org ?? DEFAULT_ORG;
+/** The window a person's availability is actually checked against: their settings ∩ the org window. */
+export function effectiveWindow(cfg: HostSettings, org: OrgSettings = DEFAULT_ORG): OrgSettings {
+  const ws = Math.max(mins(cfg.workStart ?? org.workStart), mins(org.workStart));
+  const we = Math.min(mins(cfg.workEnd ?? org.workEnd), mins(org.workEnd));
+  const days = (cfg.workDays ?? org.workDays).filter((d) => org.workDays.includes(d));
+  const hhmm = (m: number) =>
+    `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+  return { workStart: hhmm(ws), workEnd: hhmm(we), workDays: days };
+}
 /** Earliest allowed start: midnight (host timezone) n days from today, never before now. */
 export function earliestStart(cfg: HostSettings, now: number): number {
   const tz = cfg.timezone ?? DEFAULT_WORK.timezone;
   const key = addDays(dayKey(new Date(now).toISOString(), tz), cfg.minNoticeDays);
   return Math.max(now, Date.parse(localInputToIso(`${key}T00:00`, tz)));
 }
-/** Why a start/end can't be offered under the host's window settings, or null when fine. */
-export function windowProblem(cfg: HostSettings, start: string, end: string, now: number): string | null {
+/** Why a start/end falls outside the effective working window, or null. Ignores the "days out" rule. */
+export function windowViolation(
+  cfg: HostSettings,
+  start: string,
+  end: string,
+  org: OrgSettings = DEFAULT_ORG,
+): string | null {
   const tz = cfg.timezone ?? DEFAULT_WORK.timezone;
-  if (Date.parse(start) < earliestStart(cfg, now))
-    return cfg.minNoticeDays === 0 ? "Availability can't be in the past" : `Availability must be at least ${cfg.minNoticeDays} day(s) out`;
   const a = isoToLocalInput(start, tz);
   const b = isoToLocalInput(end, tz);
   const day = new Date(`${a.slice(0, 10)}T00:00:00Z`).getUTCDay();
-  if (!(cfg.workDays ?? DEFAULT_WORK.workDays).includes(day)) return "That day is switched off in your settings";
-  const ws = mins(cfg.workStart ?? DEFAULT_WORK.workStart);
-  const we = mins(cfg.workEnd ?? DEFAULT_WORK.workEnd);
+  const win = effectiveWindow(cfg, org);
+  if (!win.workDays.includes(day))
+    return "That day is outside the working days your settings allow";
+  const ws = mins(win.workStart);
+  const we = mins(win.workEnd);
   const sm = mins(a.slice(11, 16));
-  const em = b.slice(0, 10) === a.slice(0, 10) ? mins(b.slice(11, 16)) : b.slice(11, 16) === "00:00" && we === 1440 ? 1440 : Infinity;
-  if (sm < ws || em > we) return `Availability must be within working hours (${cfg.workStart ?? DEFAULT_WORK.workStart}–${cfg.workEnd ?? DEFAULT_WORK.workEnd})`;
+  const em =
+    b.slice(0, 10) === a.slice(0, 10)
+      ? mins(b.slice(11, 16))
+      : b.slice(11, 16) === "00:00" && we === 1440
+        ? 1440
+        : Infinity;
+  if (sm < ws || em > we)
+    return `Availability must be within working hours (${win.workStart}–${win.workEnd})`;
   return null;
 }
+/** Why a start/end can't be offered under the host's settings and the org window, or null when fine. */
+export function windowProblem(
+  cfg: HostSettings,
+  start: string,
+  end: string,
+  now: number,
+  org: OrgSettings = DEFAULT_ORG,
+): string | null {
+  if (Date.parse(start) < earliestStart(cfg, now))
+    return cfg.minNoticeDays === 0
+      ? "Availability can't be in the past"
+      : `Availability must be at least ${cfg.minNoticeDays} day(s) out`;
+  return windowViolation(cfg, start, end, org);
+}
+/**
+ * Bumped whenever the demo data shape changes (v2: admin role, organisation window,
+ * weekday-only sample data; v3: employees vs interview candidates, named rounds; v4: a
+ * `kind` on each guest and a `summary` on bookings), so a
+ * browser holding an older demo state reseeds instead of showing data that no longer
+ * matches the code.
+ */
+export const STATE_VERSION = 4;
+
 export interface DemoState {
-  version: 1;
+  version: number;
   users: User[];
   slots: Slot[];
   settings?: Record<string, HostSettings>;
+  /** Org-wide limits set by an admin; people can narrow them in their own settings. */
+  org?: OrgSettings;
 }
 
 export const DEFAULT_TYPES: AvailabilityType[] = [
@@ -95,10 +220,42 @@ export const DEFAULT_TYPES: AvailabilityType[] = [
   { id: "t-office", name: "Office hours", color: "#15803d", softHours: 5 },
 ];
 export function getSettings(s: DemoState, userId: string): HostSettings {
-  return s.settings?.[userId] ?? { minNoticeDays: 0, types: DEFAULT_TYPES.map((t) => ({ ...t })), ...DEFAULT_WORK, workDays: [...DEFAULT_WORK.workDays] };
+  return (
+    s.settings?.[userId] ?? {
+      minNoticeDays: 0,
+      types: DEFAULT_TYPES.map((t) => ({ ...t })),
+      ...DEFAULT_WORK,
+      workDays: [...DEFAULT_WORK.workDays],
+    }
+  );
+}
+/** Save an admin's org-wide window. */
+export function updateOrg(s: DemoState, userId: string, next: OrgSettings): OrgSettings {
+  if (findUser(s, userId).role !== "admin")
+    throw new RuleError("Only an admin can change the organisation's working window");
+  if (!HHMM.test(next.workStart) || !HHMM.test(next.workEnd))
+    throw new RuleError("Working hours must be times like 09:00", 400);
+  if (mins(next.workStart) >= mins(next.workEnd))
+    throw new RuleError("Working hours must end after they start", 400);
+  const workDays = [...new Set(next.workDays.map(Number))].filter((d) => d >= 0 && d <= 6).sort();
+  if (!workDays.length) throw new RuleError("Turn on at least one day of the week", 400);
+  const org: OrgSettings = { workStart: next.workStart, workEnd: next.workEnd, workDays };
+  // The org window binds everyone, so an existing booking outside it would become invalid.
+  const stranded = s.slots.filter(
+    (x) =>
+      x.status !== "cancelled" && windowViolation(getSettings(s, x.hostId), x.start, x.end, org),
+  );
+  if (stranded.length)
+    throw new RuleError(
+      `${stranded.length} existing ${stranded.length === 1 ? "slot falls" : "slots fall"} outside this window — move or cancel them first`,
+      409,
+    );
+  s.org = org;
+  return s.org;
 }
 export function updateSettings(s: DemoState, userId: string, next: HostSettings): HostSettings {
-  if (findUser(s, userId).role !== "host") throw new RuleError("Only people offering time have availability settings");
+  if (findUser(s, userId).role !== "host")
+    throw new RuleError("Only people offering time have availability settings");
   const n = Math.floor(Number(next.minNoticeDays));
   if (!Number.isFinite(n) || n < 0) throw new RuleError("Days out must be 0 or more", 400);
   const types = (next.types ?? []).map((t) => {
@@ -112,7 +269,8 @@ export function updateSettings(s: DemoState, userId: string, next: HostSettings)
     };
     const soft = cap(t.softHours);
     const hard = cap(t.hardHours);
-    if (soft !== undefined && hard !== undefined && soft > hard) throw new RuleError(`${name}: soft cap can't be above the hard cap`, 400);
+    if (soft !== undefined && hard !== undefined && soft > hard)
+      throw new RuleError(`${name}: soft cap can't be above the hard cap`, 400);
     return {
       id: t.id || `t-${Date.now().toString(36)}-${(counter++).toString(36)}`,
       name,
@@ -124,11 +282,35 @@ export function updateSettings(s: DemoState, userId: string, next: HostSettings)
   if (!types.length) throw new RuleError("Keep at least one availability type", 400);
   const workStart = next.workStart ?? DEFAULT_WORK.workStart;
   const workEnd = next.workEnd ?? DEFAULT_WORK.workEnd;
-  if (!HHMM.test(workStart) || !HHMM.test(workEnd)) throw new RuleError("Working hours must be times like 09:00", 400);
-  if (mins(workStart) >= mins(workEnd)) throw new RuleError("Working hours must end after they start", 400);
-  const workDays = [...new Set((next.workDays ?? DEFAULT_WORK.workDays).map(Number))].filter((d) => d >= 0 && d <= 6).sort();
+  if (!HHMM.test(workStart) || !HHMM.test(workEnd))
+    throw new RuleError("Working hours must be times like 09:00", 400);
+  if (mins(workStart) >= mins(workEnd))
+    throw new RuleError("Working hours must end after they start", 400);
+  const workDays = [...new Set((next.workDays ?? DEFAULT_WORK.workDays).map(Number))]
+    .filter((d) => d >= 0 && d <= 6)
+    .sort();
   if (!workDays.length) throw new RuleError("Turn on at least one day of the week", 400);
-  const out: HostSettings = { minNoticeDays: n, types, timezone: next.timezone || DEFAULT_WORK.timezone, workStart, workEnd, workDays };
+  const out: HostSettings = {
+    minNoticeDays: n,
+    types,
+    timezone: next.timezone || DEFAULT_WORK.timezone,
+    workStart,
+    workEnd,
+    workDays,
+  };
+  // Never strand existing availability outside the window: nothing already offered or booked
+  // may end up on a switched-off day or outside the hours, so that rule holds for everyone.
+  const clashes = s.slots.filter(
+    (x) =>
+      x.hostId === userId &&
+      x.status !== "cancelled" &&
+      windowViolation(out, x.start, x.end, orgOf(s)),
+  );
+  if (clashes.length)
+    throw new RuleError(
+      `Move or cancel ${clashes.length} existing ${clashes.length === 1 ? "slot" : "slots"} first: they'd fall outside the new window`,
+      409,
+    );
   s.settings = { ...(s.settings ?? {}), [userId]: out };
   return out;
 }
@@ -141,21 +323,45 @@ export function weekStartUtc(iso: string): number {
   return d.getTime();
 }
 /** Hours of a type the host has offered in the week containing iso (cancelled excluded). */
-export function hoursUsed(s: DemoState, hostId: string, typeId: string, iso: string, ignoreId?: string): number {
+export function hoursUsed(
+  s: DemoState,
+  hostId: string,
+  typeId: string,
+  iso: string,
+  ignoreId?: string,
+): number {
   const w = weekStartUtc(iso);
   return s.slots
-    .filter((x) => x.hostId === hostId && x.typeId === typeId && x.status !== "cancelled" && x.id !== ignoreId && weekStartUtc(x.start) === w)
+    .filter(
+      (x) =>
+        x.hostId === hostId &&
+        x.typeId === typeId &&
+        x.status !== "cancelled" &&
+        x.id !== ignoreId &&
+        weekStartUtc(x.start) === w,
+    )
     .reduce((a, x) => a + (Date.parse(x.end) - Date.parse(x.start)) / 3600000, 0);
 }
-function checkAvailabilityRules(s: DemoState, hostId: string, start: string, end: string, typeId: string | undefined, now: number, ignoreId?: string) {
+function checkAvailabilityRules(
+  s: DemoState,
+  hostId: string,
+  start: string,
+  end: string,
+  typeId: string | undefined,
+  now: number,
+  ignoreId?: string,
+) {
   const cfg = getSettings(s, hostId);
-  const problem = windowProblem(cfg, start, end, now);
+  const problem = windowProblem(cfg, start, end, now, orgOf(s));
   if (problem) throw new RuleError(problem, 400);
   if (!typeId) return;
   const t = cfg.types.find((x) => x.id === typeId);
   if (!t) throw new RuleError("Unknown availability type", 400);
   const len = (Date.parse(end) - Date.parse(start)) / 3600000;
-  if (t.hardHours !== undefined && hoursUsed(s, hostId, typeId, start, ignoreId) + len > t.hardHours + 1e-9)
+  if (
+    t.hardHours !== undefined &&
+    hoursUsed(s, hostId, typeId, start, ignoreId) + len > t.hardHours + 1e-9
+  )
     throw new RuleError(`That's over your ${t.hardHours}h hard cap for ${t.name} this week`, 409);
 }
 
@@ -171,29 +377,219 @@ export class RuleError extends Error {
   }
 }
 
-function at(dayOffset: number, hour: number): string {
-  const d = new Date();
-  d.setUTCHours(hour, 0, 0, 0);
-  d.setUTCDate(d.getUTCDate() + dayOffset);
-  return d.toISOString();
+/**
+ * An empty starting point: the admin and the two people offering time, no slots at all.
+ * Published so the app can load it (public/empty-state.json) when the demo data is too busy.
+ */
+export function blankState(): DemoState {
+  return {
+    version: STATE_VERSION,
+    users: SEED_USERS.filter((u) => u.role !== "guest").map((u) => ({ ...u })),
+    slots: [],
+    org: { ...DEFAULT_ORG, workDays: [...DEFAULT_ORG.workDays] },
+  };
 }
 
+/** UTC ISO for a calendar date at a given UTC hour. */
+function isoAt(key: string, hour: number, minute = 0): string {
+  return `${key}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}:00.000Z`;
+}
+/** The working date n calendar days from today; weekends are skipped so demo data never lands on one. */
+function workdayFromToday(n: number): string {
+  let key = addDays(todayKey("UTC"), n);
+  while ([0, 6].includes(new Date(`${key}T00:00:00Z`).getUTCDay())) key = addDays(key, 1);
+  return key;
+}
+
+/**
+ * Demo people. The admin can switch between everyone; the hosts offer time. Guests are two kinds:
+ * employees (mentoring / office hours) and interview candidates (named interview rounds), each
+ * named for the country they are based in.
+ */
+const SEED_USERS: User[] = [
+  {
+    id: "u-admin",
+    name: "Avery Quinn",
+    email: "admin@example.com",
+    position: "Programme Admin",
+    location: "United Kingdom",
+    role: "admin",
+  },
+  {
+    id: "u-host-1",
+    name: "Maya Chen",
+    email: "maya@time-coordinator.demo",
+    position: "Principal Engineer",
+    location: "United Kingdom",
+    role: "host",
+  },
+  {
+    id: "u-host-2",
+    name: "Tomás Rivera",
+    email: "tomas@time-coordinator.demo",
+    position: "Design Lead",
+    location: "Spain",
+    role: "host",
+  },
+  // Employees: they reserve mentoring and office hours, never interviews.
+  {
+    id: "u-guest-1",
+    kind: "employee",
+    name: "Nguyễn Minh Anh",
+    email: "minh.anh@time-coordinator.demo",
+    position: "Backend Engineer",
+    location: "Vietnam",
+    role: "guest",
+  },
+  {
+    id: "u-guest-2",
+    kind: "employee",
+    name: "Ben Okafor",
+    email: "ben@time-coordinator.demo",
+    position: "Frontend Engineer",
+    location: "United Kingdom",
+    role: "guest",
+  },
+  {
+    id: "u-guest-3",
+    kind: "employee",
+    name: "Lena Hoffmann",
+    email: "lena@time-coordinator.demo",
+    position: "Platform Engineer",
+    location: "Germany",
+    role: "guest",
+  },
+  // Interview candidates: they only ever book named interview rounds.
+  {
+    id: "u-guest-4",
+    kind: "candidate",
+    name: "Camille Dubois",
+    email: "camille@time-coordinator.demo",
+    position: "Data Candidate",
+    location: "France",
+    role: "guest",
+  },
+  {
+    id: "u-guest-5",
+    kind: "candidate",
+    name: "Giulia Ferrari",
+    email: "giulia@time-coordinator.demo",
+    position: "Mobile Candidate",
+    location: "Italy",
+    role: "guest",
+  },
+  {
+    id: "u-guest-6",
+    kind: "candidate",
+    name: "Karl Tamm",
+    email: "karl@time-coordinator.demo",
+    position: "Security Candidate",
+    location: "Estonia",
+    role: "guest",
+  },
+  {
+    id: "u-guest-7",
+    kind: "candidate",
+    name: "Trần Thu Hà",
+    email: "thu.ha@time-coordinator.demo",
+    position: "QA Candidate",
+    location: "Vietnam",
+    role: "guest",
+  },
+];
+
+/** The stages of an interview loop, in order. */
+const INTERVIEW_ROUNDS = [
+  "Intro call",
+  "Technical interview",
+  "Pairing session",
+  "System design",
+  "Team fit",
+  "Offer conversation",
+];
+
+/** What an employee books with their mentor or a colleague. */
+const EMPLOYEE_SESSIONS = ["Mentoring", "Office hours"];
+
+/**
+ * Each demo person's diary makes sense as a story:
+ *  - interview candidates book the rounds of their loop, in order, spread over weeks;
+ *  - employees book mentoring and office hours, on different days.
+ * Every entry carries a `summary` so the calendar says what the time is actually for.
+ */
 export function seedState(): DemoState {
-  const users: User[] = [
-    { id: "u-host-1", name: "Maya Chen", email: "maya@time-coordinator.demo", position: "Principal Engineer", role: "host" },
-    { id: "u-host-2", name: "Tomás Rivera", email: "tomas@time-coordinator.demo", position: "Design Lead", role: "host" },
-    { id: "u-guest-1", name: "Priya Shah", email: "priya@time-coordinator.demo", position: "Product Manager", role: "guest" },
-    { id: "u-guest-2", name: "Ben Okafor", email: "ben@time-coordinator.demo", position: "Junior Developer", role: "guest" },
-  ];
-  const slots: Slot[] = [
-    { id: "s-1", hostId: "u-host-1", start: at(1, 9), end: at(1, 10), status: "open", typeId: "t-mentoring" },
-    { id: "s-2", hostId: "u-host-1", start: at(1, 14), end: at(1, 15), status: "booked", bookedBy: "u-guest-2", typeId: "t-mentoring" },
-    { id: "s-3", hostId: "u-host-1", start: at(2, 10), end: at(2, 11), status: "open", typeId: "t-office" },
-    { id: "s-4", hostId: "u-host-2", start: at(1, 11), end: at(1, 12), status: "open", typeId: "t-interview" },
-    { id: "s-5", hostId: "u-host-2", start: at(3, 15), end: at(3, 16), status: "booked", bookedBy: "u-guest-1", typeId: "t-mentoring" },
-    { id: "s-6", hostId: "u-host-2", start: at(4, 13), end: at(4, 14), status: "open", typeId: "t-office" },
-  ];
-  return { version: 1, users, slots };
+  const users = SEED_USERS.map((u) => ({ ...u }));
+  const slots: Slot[] = [];
+  let n = 0;
+  const add = (
+    hostId: string,
+    dayOffset: number,
+    hour: number,
+    typeId: string,
+    status: SlotStatus,
+    extra: Partial<Slot> = {},
+  ) => {
+    const start = isoAt(workdayFromToday(dayOffset), hour);
+    const end = new Date(Date.parse(start) + 3600000).toISOString();
+    slots.push({ id: `s-${++n}`, hostId, start, end, status, typeId, ...extra });
+  };
+  const at = (dayOffset: number, hour: number) => [dayOffset, hour] as const;
+
+  // Interview candidates: one round per visit, in the order of the loop, three weeks apart.
+  const candidates = [
+    { id: "u-guest-4", host: "u-host-1", rounds: [0, 1, 2], first: at(2, 9) },
+    { id: "u-guest-5", host: "u-host-2", rounds: [0, 1, 3], first: at(3, 11) },
+    { id: "u-guest-6", host: "u-host-1", rounds: [1, 3, 4], first: at(4, 10) },
+    { id: "u-guest-7", host: "u-host-2", rounds: [0, 2, 4], first: at(5, 15) },
+  ] as const;
+  for (const c of candidates) {
+    c.rounds.forEach((round, i) => {
+      const [day, hour] = c.first;
+      // A pulled round is rescheduled, so the same person keeps a coherent (if interrupted) loop.
+      const cancelled = i === 1 && c.id !== "u-guest-4";
+      add(c.host, day + i * 21, hour, "t-interview", cancelled ? "cancelled" : "booked", {
+        bookedBy: c.id,
+        summary: `Interview · ${INTERVIEW_ROUNDS[round]} (round ${i + 1} of ${c.rounds.length})`,
+        ...(cancelled
+          ? { cancelReason: "Panel member unavailable — moved to the next round" }
+          : {}),
+      });
+    });
+  }
+
+  // Employees: mentoring with one host, office hours with the other, spread across the quarter.
+  const employees = [
+    { id: "u-guest-1", mentor: "u-host-1", day: 1, hour: 14 },
+    { id: "u-guest-2", mentor: "u-host-2", day: 2, hour: 13 },
+    { id: "u-guest-3", mentor: "u-host-1", day: 6, hour: 9 },
+  ] as const;
+  for (const e of employees) {
+    for (let visit = 0; visit < 4; visit++) {
+      const kind = EMPLOYEE_SESSIONS[visit % EMPLOYEE_SESSIONS.length]!;
+      const typeId = kind === "Mentoring" ? "t-mentoring" : "t-office";
+      const cancelled = visit === 2 && e.id === "u-guest-2";
+      add(e.mentor, e.day + visit * 14, e.hour, typeId, cancelled ? "cancelled" : "booked", {
+        bookedBy: e.id,
+        summary: kind === "Mentoring" ? "Career development" : "Project review",
+        ...(cancelled ? { cancelReason: "Rescheduled at the employee's request" } : {}),
+      });
+    }
+  }
+
+  // A few open windows so there is always something new to reserve.
+  add("u-host-1", 1, 11, "t-mentoring", "open");
+  add("u-host-1", 2, 15, "t-office", "open");
+  add("u-host-1", 5, 9, "t-interview", "open");
+  add("u-host-2", 1, 10, "t-office", "open");
+  add("u-host-2", 3, 16, "t-interview", "open");
+  add("u-host-2", 6, 13, "t-mentoring", "open");
+
+  return {
+    version: STATE_VERSION,
+    users,
+    slots,
+    org: { ...DEFAULT_ORG, workDays: [...DEFAULT_ORG.workDays] },
+  };
 }
 
 export function loadState(): DemoState {
@@ -201,7 +597,8 @@ export function loadState(): DemoState {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as DemoState;
-      if (parsed.version === 1 && Array.isArray(parsed.slots)) return parsed;
+      if (parsed.version === STATE_VERSION && Array.isArray(parsed.slots))
+        return { org: DEFAULT_ORG, ...parsed };
     }
   } catch {
     /* fall through to seed */
@@ -228,7 +625,8 @@ function findSlot(s: DemoState, id: string): Slot {
 function validRange(start: string, end: string) {
   const a = Date.parse(start);
   const b = Date.parse(end);
-  if (Number.isNaN(a) || Number.isNaN(b) || b <= a) throw new RuleError("End must be after start", 400);
+  if (Number.isNaN(a) || Number.isNaN(b) || b <= a)
+    throw new RuleError("End must be after start", 400);
 }
 function overlaps(s: DemoState, hostId: string, start: string, end: string, ignoreId?: string) {
   const a = Date.parse(start);
@@ -247,19 +645,38 @@ let counter = 0;
 const newId = () => `s-${Date.now().toString(36)}-${(counter++).toString(36)}`;
 
 /** Host offers a new window of time. */
-export function offerSlot(s: DemoState, userId: string, start: string, end: string, typeId?: string, now = Date.now(), ctx?: ClientContext): Slot {
-  if (findUser(s, userId).role !== "host") throw new RuleError("Only people offering time can add availability");
+export function offerSlot(
+  s: DemoState,
+  userId: string,
+  start: string,
+  end: string,
+  typeId?: string,
+  now = Date.now(),
+  ctx?: ClientContext,
+): Slot {
+  if (findUser(s, userId).role !== "host")
+    throw new RuleError("Only people offering time can add availability");
   validRange(start, end);
   checkAvailabilityRules(s, userId, start, end, typeId, now);
-  if (overlaps(s, userId, start, end)) throw new RuleError("Overlaps another of your availability", 409);
-  const slot: Slot = { id: newId(), hostId: userId, start, end, status: "open", ...(typeId ? { typeId } : {}), meta: metaFrom(ctx, now) };
+  if (overlaps(s, userId, start, end))
+    throw new RuleError("Overlaps another of your availability", 409);
+  const slot: Slot = {
+    id: newId(),
+    hostId: userId,
+    start,
+    end,
+    status: "open",
+    ...(typeId ? { typeId } : {}),
+    meta: metaFrom(ctx, now),
+  };
   s.slots.push(slot);
   return slot;
 }
 
 /** Guest reserves an open slot. */
 export function bookSlot(s: DemoState, userId: string, slotId: string): Slot {
-  if (findUser(s, userId).role !== "guest") throw new RuleError("Only reserving participants can book");
+  if (findUser(s, userId).role !== "guest")
+    throw new RuleError("Only reserving participants can book");
   const slot = findSlot(s, slotId);
   if (slot.status !== "open") throw new RuleError("This slot is no longer available", 409);
   slot.status = "booked";
@@ -268,13 +685,24 @@ export function bookSlot(s: DemoState, userId: string, slotId: string): Slot {
 }
 
 /** Only the host who owns the slot may move it. A booking stays with its guest. */
-export function rescheduleSlot(s: DemoState, userId: string, slotId: string, start: string, end: string, now = Date.now(), ctx?: ClientContext): Slot {
+export function rescheduleSlot(
+  s: DemoState,
+  userId: string,
+  slotId: string,
+  start: string,
+  end: string,
+  now = Date.now(),
+  ctx?: ClientContext,
+): Slot {
   const slot = findSlot(s, slotId);
-  if (slot.hostId !== userId) throw new RuleError("Only the person offering this time can reschedule it");
-  if (slot.status === "cancelled") throw new RuleError("Cancelled slots cannot be rescheduled", 409);
+  if (slot.hostId !== userId)
+    throw new RuleError("Only the person offering this time can reschedule it");
+  if (slot.status === "cancelled")
+    throw new RuleError("Cancelled slots cannot be rescheduled", 409);
   validRange(start, end);
   checkAvailabilityRules(s, userId, start, end, slot.typeId, now, slotId);
-  if (overlaps(s, userId, start, end, slotId)) throw new RuleError("Overlaps another of your availability", 409);
+  if (overlaps(s, userId, start, end, slotId))
+    throw new RuleError("Overlaps another of your availability", 409);
   slot.rescheduledFrom = slot.start;
   slot.start = start;
   slot.end = end;
@@ -285,7 +713,8 @@ export function rescheduleSlot(s: DemoState, userId: string, slotId: string, sta
 /** Only the owning host may cancel (pull out), with an optional reason. */
 export function cancelSlot(s: DemoState, userId: string, slotId: string, reason?: string): Slot {
   const slot = findSlot(s, slotId);
-  if (slot.hostId !== userId) throw new RuleError("Only the person offering this time can cancel it");
+  if (slot.hostId !== userId)
+    throw new RuleError("Only the person offering this time can cancel it");
   if (slot.status === "cancelled") throw new RuleError("Already cancelled", 409);
   slot.status = "cancelled";
   const r = reason?.trim();
@@ -293,12 +722,12 @@ export function cancelSlot(s: DemoState, userId: string, slotId: string, reason?
   return slot;
 }
 
-/** What a given user sees. Hosts: their own slots. Guests: all non-cancelled slots plus their own cancelled bookings. */
+/** What a given user sees. Hosts: their own slots. Candidates: open time plus their own appointments (cancelled ones included). */
 export function visibleSlots(s: DemoState, userId: string): Slot[] {
   const u = findUser(s, userId);
   const list =
     u.role === "host"
       ? s.slots.filter((x) => x.hostId === userId)
-      : s.slots.filter((x) => x.status !== "cancelled" || x.bookedBy === userId);
+      : s.slots.filter((x) => x.status === "open" || x.bookedBy === userId);
   return [...list].sort((a, b) => a.start.localeCompare(b.start));
 }
