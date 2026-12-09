@@ -99,6 +99,12 @@ jobs:
       - name: Deploy preview to preview-builds/<branch>
         if: github.event_name == 'pull_request'
         uses: peaceiris/actions-gh-pages@v4
+        env:
+          # The repository is a SHA-256 (object-format) repo, but the action runs a plain
+          # `git init`, which defaults to SHA-1 — the push then fails with "the receiving end
+          # does not support this repository's hash algorithm". Git reads GIT_DEFAULT_HASH for
+          # new repositories, and the action spawns git with process.env, so it inherits this.
+          GIT_DEFAULT_HASH: sha256
         with:
           publish_branch: gh-pages
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -165,6 +171,9 @@ jobs:
       - name: Deploy main to root
         if: github.event_name != 'pull_request'
         uses: peaceiris/actions-gh-pages@v4
+        env:
+          # Same as the preview deploy: keep the action's throwaway repo SHA-256.
+          GIT_DEFAULT_HASH: sha256
         with:
           publish_branch: gh-pages
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -184,6 +193,9 @@ jobs:
       - name: Force redeploy of GitHub Pages
         if: github.event_name != 'pull_request'
         uses: peaceiris/actions-gh-pages@v4
+        env:
+          # Same as the other deploys: keep the action's throwaway repo SHA-256.
+          GIT_DEFAULT_HASH: sha256
         with:
           publish_branch: gh-pages
           github_token: ${{ secrets.GITHUB_TOKEN }}
