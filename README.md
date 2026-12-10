@@ -25,9 +25,9 @@ npm run dev
 
 Two builds come out of the same source:
 
-| Command | Rendering | Output | Use |
-| --- | --- | --- | --- |
-| `npm run build` | SSR (TanStack Start on Nitro/Cloudflare) | `.output/` | Cloudflare Workers, SSR hosts |
+| Command                | Rendering                                      | Output         | Use                               |
+| ---------------------- | ---------------------------------------------- | -------------- | --------------------------------- |
+| `npm run build`        | SSR (TanStack Start on Nitro/Cloudflare)       | `.output/`     | Cloudflare Workers, SSR hosts     |
 | `npm run build:static` | Prerendered HTML hydrated in the browser (SPA) | `dist/client/` | GitHub Pages, S3, any static host |
 
 The static build sets `PAGES_STATIC=1`, which turns off Nitro and prerenders every route. It
@@ -49,11 +49,11 @@ npm run preview:static        # serve dist/client locally
 
 Signed out, `/` is a short introduction with links into two ways to explore:
 
-| Route | What it is |
-| --- | --- |
+| Route      | What it is                                                                                                                                                                                                |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/sign-in` | A sign-in form: email + password, or a fake passkey prompt for accounts that have one. Checked by the MSW-only `POST /api/demo/login`. Candidates added through outreach can use it with `demo-password`. |
-| `/demo` | A one-click persona picker — jump straight into anyone's diary, no form. |
-| `/login` | Alias for `/sign-in` so older links still work. |
+| `/demo`    | A one-click persona picker — jump straight into anyone's diary, no form.                                                                                                                                  |
+| `/login`   | Alias for `/sign-in` so older links still work.                                                                                                                                                           |
 
 Every demo account uses the password `demo-password` (e.g. `admin@example.com`). The admin and
 Maya Chen also accept the passkey option. These credentials are demo fixtures in
@@ -69,6 +69,16 @@ Maya Chen also accept the passkey option. These credentials are demo fixtures in
 - Employees from Vietnam, the UK and Germany who book **mentoring and office hours**.
 - Interview candidates from France, Italy, Estonia and Vietnam who book **named interview
   rounds** ("Interview · Technical interview (round 2 of 3)"), in order and weeks apart.
+
+Time is offered for one audience or the other, so candidates only ever see interview slots and
+employees only ever see mentoring and office hours. Anyone holding a booking can cancel it — the
+time goes back to the pool for someone else and the cancellation is kept on the record — and
+**Cancel all upcoming** (on a candidate's own page, or per candidate in the admin overview) gives
+back everything still to come in one go, e.g. when a candidate accepts another offer.
+
+An admin reserves time from their screening diary: **Book a candidate** adds a brand-new person
+(name, email, phone), while **Reserve for someone** puts an existing person in a free slot — it
+lands on their own diary and is recorded as booked by the admin.
 
 The seed is about three months of weekday-only interviews plus some cancellations. The
 organisation window defaults to 09:00–17:00, Monday–Friday; people can narrow their own hours and

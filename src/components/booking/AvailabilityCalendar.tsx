@@ -33,9 +33,12 @@ function useNarrowCalendar() {
 }
 
 export type CalView = "day" | "week" | "month";
-const HOUR = 48;
+/** A week packs seven columns, so its hours stay short; a single day has room to breathe. */
+const HOUR_WEEK = 48;
+const HOUR_DAY = 96;
 /** Tallest the grid grows before it scrolls instead of stretching the page. */
 const VIEWPORT_CAP = 560;
+const VIEWPORT_CAP_DAY = 720;
 /** Hours one "show earlier/later" click reveals. Always all offered; the result is clamped. */
 const STEP_SIZES = [4, 2, 1] as const;
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -51,9 +54,15 @@ interface Props {
   blocked: (startIso: string, endIso: string) => boolean;
   onCreate: (startIso: string) => void;
   onSelect: (s: Slot) => void;
-  label: (s: Slot) => ReactNode;
+  /**
+   * What to draw inside a slot. `compact` asks for a one-line version, for boxes too short to
+   * carry the normal multi-line label (a 15-minute screening call is only 20px tall).
+   */
+  label: (s: Slot, compact: boolean) => ReactNode;
   /** Category colour (hex) for a slot. */
   color: (s: Slot) => string | undefined;
+  /** Whether a slot is free, held, or withdrawn. */
+  state: (s: Slot) => SlotState;
 }
 
 const text = (n: ReactNode): string =>
@@ -65,16 +74,24 @@ const text = (n: ReactNode): string =>
         ? text((n as { props: { children?: ReactNode } }).props.children)
         : "";
 
-const paint = (s: Slot, c?: string) =>
-  !c || s.status === "cancelled"
+/**
+ * How a slot reads at a glance: withdrawn availability, time somebody holds, or time on offer.
+ * `state` is supplied by the page because bookings live beside slots, not on them.
+ */
+export type SlotState = "open" | "provisional" | "confirmed" | "cancelled";
+
+const paint = (state: SlotState, c?: string) =>
+  !c || state === "cancelled"
     ? {}
-    : s.status === "booked"
+    : state === "confirmed"
       ? { background: c, color: "#fff", borderLeft: `4px solid ${c}` }
-      : { background: `${c}1f`, borderLeft: `4px solid ${c}` };
-const tone = (s: Slot) =>
-  s.status === "booked"
+      : state === "provisional"
+        ? { background: `${c}66`, borderLeft: `4px dashed ${c}` }
+        : { background: `${c}1f`, borderLeft: `4px solid ${c}` };
+const tone = (state: SlotState) =>
+  state === "confirmed"
     ? "bg-primary text-primary-foreground"
-    : s.status === "cancelled"
+    : state === "cancelled"
       ? "bg-muted text-muted-foreground line-through"
       : "bg-accent text-accent-foreground border border-primary/40";
 
@@ -167,7 +184,8 @@ export function AvailabilityCalendar(p: Props) {
 
 function TimeGrid(p: Props & { days: string[]; today: string }) {
   const scroller = useRef<HTMLDivElement>(null);
-  const title = (s: Slot) => text(p.label(s));
+  // Tooltip/announcement text: always the full label, never the compact one.
+  const title = (s: Slot) => text(p.label(s, false));
 
   // The hours shown start as the bookable part of the day, with "load more" revealing the rest
   // an hour at a time. The window comes from `blocked()` on the first day shown, which already
@@ -206,18 +224,22 @@ function TimeGrid(p: Props & { days: string[]; today: string }) {
   const first = Math.max(0, core.from - above);
   const last = Math.min(24, core.to + below);
   const hours = Array.from({ length: last - first }, (_, i) => first + i);
+  // A day view can afford twice the height, which is what makes short slots legible.
+  const single = p.days.length === 1;
+  const hour = single ? HOUR_DAY : HOUR_WEEK;
+  const cap = single ? VIEWPORT_CAP_DAY : VIEWPORT_CAP;
 
-  // Land on the working day whenever the shape of the grid changes.
-  // Keep the working day in view as the window grows or the grid changes shape. The dependency
-  // array length must stay constant, so the span travels as a single value.
+  // One day has the room to show the whole working day at once, and starting at the top means
+  // you see the earliest slot rather than half-way down. A week keeps the working day in view.
+  // The dependency array length must stay constant, so the span travels as a single value.
   const span = `${first}-${last}`;
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
-    const target = Math.max(0, (first - 1) * HOUR);
+    const target = p.days.length === 1 ? 0 : Math.max(0, (first - 1) * hour);
     el.scrollTop = Math.min(target, Math.max(0, el.scrollHeight - el.clientHeight));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [p.days.join(","), p.view, p.tz, span]);
+  }, [p.days.join(","), p.view, p.tz, span, hour]);
 
   const cols = `40px repeat(${p.days.length}, minmax(0, 1fr))`;
   return (
@@ -268,14 +290,14 @@ function TimeGrid(p: Props & { days: string[]; today: string }) {
           <div
             ref={scroller}
             className="overflow-y-auto"
-            style={{ height: Math.min(hours.length * HOUR, VIEWPORT_CAP) }}
+            style={{ height: Math.min(hours.length * hour, cap) }}
           >
             <div className="relative grid" style={{ gridTemplateColumns: cols }}>
               <div>
                 {hours.map((h) => (
                   <div
                     key={h}
-                    style={{ height: HOUR }}
+                    style={{ height: hour }}
                     className="pr-2 text-right text-xs text-muted-foreground"
                   >
                     {h ? `${pad(h)}:00` : ""}
@@ -293,7 +315,7 @@ function TimeGrid(p: Props & { days: string[]; today: string }) {
                     return (
                       <button
                         key={h}
-                        style={{ height: HOUR }}
+                        style={{ height: hour }}
                         disabled={blocked}
                         aria-label={blocked ? undefined : `Add availability ${d} ${pad(h)}:00`}
                         onClick={() => p.onCreate(iso)}
@@ -307,14 +329,18 @@ function TimeGrid(p: Props & { days: string[]; today: string }) {
                   {p.slots
                     .filter((s) => dayKey(s.start, p.tz) === d)
                     .map((s) => {
-                      // Position relative to the first hour shown, not midnight.
-                      const top = (minutesOfDay(s.start, p.tz) / 60 - first) * HOUR;
-                      const h = Math.max(
-                        20,
-                        ((Date.parse(s.end) - Date.parse(s.start)) / 3600000) * HOUR,
+                      // Position relative to the first hour shown, not midnight. The height is
+                      // proportional, never padded to a minimum — padding short slots to a
+                      // readable height makes back-to-back 15-minute calls overlap.
+                      const top = (minutesOfDay(s.start, p.tz) / 60 - first) * hour;
+                      const height = Math.min(
+                        ((Date.parse(s.end) - Date.parse(s.start)) / 3600000) * hour,
+                        hours.length * hour - top,
                       );
+                      // Too short for several lines: draw the compact one-line label instead.
+                      const compact = height < 40;
                       // A booking outside the shown hours would otherwise float over the wrong row.
-                      if (top < 0 || top >= hours.length * HOUR) return null;
+                      if (top < 0 || top >= hours.length * hour) return null;
                       return (
                         <button
                           key={s.id}
@@ -325,15 +351,17 @@ function TimeGrid(p: Props & { days: string[]; today: string }) {
                           aria-label={title(s)}
                           style={{
                             top,
-                            height: Math.min(h, hours.length * HOUR - top),
-                            ...paint(s, p.color(s)),
+                            height,
+                            ...paint(p.state(s), p.color(s)),
                           }}
                           className={cn(
-                            "absolute inset-x-1 overflow-hidden rounded-md px-2 py-1 text-left text-xs shadow-sm",
-                            tone(s),
+                            "absolute inset-x-1 flex flex-col overflow-hidden rounded-md text-left text-xs shadow-sm",
+                            // A week column leaves ~55px inside a box, so keep the padding tight.
+                            compact ? "justify-center px-1 py-0" : "px-1 py-1",
+                            tone(p.state(s)),
                           )}
                         >
-                          {p.label(s)}
+                          {p.label(s, compact)}
                         </button>
                       );
                     })}
@@ -382,12 +410,16 @@ function LoadMore({
 }
 
 function MonthGrid(p: Props & { today: string }) {
-  const title = (s: Slot) => text(p.label(s));
+  // Tooltip/announcement text: always the full label, never the compact one.
+  const title = (s: Slot) => text(p.label(s, false));
   const first = weekStartKey(p.anchor.slice(0, 8) + "01");
   const month = p.anchor.slice(0, 7);
   const days = Array.from({ length: 42 }, (_, i) => addDays(first, i));
+  // Every row is exactly as tall as the others, so one busy day cannot stretch the whole month.
   return (
-    <div className="grid grid-cols-7">
+    // Seven rows: an auto-sized weekday header, then six equal weeks. Without the explicit
+    // template the header joins the six rows and gets stretched into a large empty band.
+    <div className="grid grid-cols-7 grid-rows-[auto_repeat(6,7rem)]">
       {days.slice(0, 7).map((d) => (
         <div
           key={d}
@@ -401,11 +433,16 @@ function MonthGrid(p: Props & { today: string }) {
         const blocked = Array.from({ length: 24 }, (_, h) =>
           localInputToIso(`${d}T${pad(h)}:00`, p.tz),
         ).every((iso) => p.blocked(iso, new Date(Date.parse(iso) + 15 * 60000).toISOString()));
+        // Show as many entries as the fixed cell has room for: three, or two when the rest
+        // will not fit alongside a "+n more" line. Nothing is hidden without saying so.
+        const entries = list.length > 3 ? 2 : list.length;
+        const shown = list.slice(0, entries);
+        const hidden = list.length - entries;
         return (
           <div
             key={d}
             className={cn(
-              "min-h-28 border-b border-l border-border p-1",
+              "flex min-h-0 flex-col overflow-hidden border-b border-l border-border p-1",
               d.slice(0, 7) !== month && "opacity-50",
               blocked && "bg-muted/60",
             )}
@@ -416,30 +453,42 @@ function MonthGrid(p: Props & { today: string }) {
                 p.onView("day");
               }}
               className={cn(
-                "mb-1 rounded px-1.5 text-sm hover:bg-muted",
+                "mb-1 w-fit shrink-0 rounded px-1.5 text-sm hover:bg-muted",
                 d === p.today && "bg-primary text-primary-foreground",
               )}
             >
               {fmtKey(d, { day: "numeric" })}
             </button>
-            <div className="space-y-1">
-              {list.slice(0, 3).map((s) => (
+            <div className="min-h-0 shrink space-y-1 overflow-hidden">
+              {shown.map((s) => (
                 <button
                   key={s.id}
                   onClick={() => p.onSelect(s)}
                   title={title(s)}
                   aria-label={title(s)}
-                  style={paint(s, p.color(s))}
+                  style={paint(p.state(s), p.color(s))}
                   className={cn(
                     "block w-full truncate rounded px-1.5 py-0.5 text-left text-xs",
-                    tone(s),
+                    tone(p.state(s)),
                   )}
                 >
-                  {p.label(s)}
+                  {p.label(s, false)}
                 </button>
               ))}
-              {list.length > 3 && (
-                <p className="px-1.5 text-xs text-muted-foreground">+{list.length - 3} more</p>
+              {hidden > 0 && (
+                // The month cell never grows: it says how many more bookings there are, and
+                // clicking opens that day, where every booking has room.
+                <button
+                  onClick={() => {
+                    p.onAnchor(d);
+                    p.onView("day");
+                  }}
+                  title={`See all ${list.length} bookings on this day`}
+                  aria-label={`See all ${list.length} bookings on this day`}
+                  className="block w-full truncate rounded px-1.5 text-left text-xs font-medium text-primary hover:bg-muted"
+                >
+                  +{hidden} booking{hidden === 1 ? "" : "s"} · day view
+                </button>
               )}
             </div>
           </div>

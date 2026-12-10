@@ -1,5 +1,5 @@
 {
-  "version": 7,
+  "version": 8,
   "users": [
     {
       "id": "u-admin",
@@ -19,7 +19,7 @@
     },
     {
       "id": "u-host-2",
-      "name": "Tomás Rivera",
+      "name": "Tom\u00e1s Rivera",
       "email": "tomas@time-coordinator.demo",
       "position": "Design Lead",
       "location": "Spain",
@@ -27,15 +27,11 @@
     }
   ],
   "slots": [],
+  "bookings": [],
+  "cancellations": [],
   "org": {
     "workStart": "09:00",
     "workEnd": "17:00",
-    "workDays": [
-      1,
-      2,
-      3,
-      4,
-      5
-    ]
+    "workDays": [1, 2, 3, 4, 5]
   }
 }

@@ -4,17 +4,25 @@ import {
   DEMO_CREDENTIALS,
   DEMO_PASSWORD,
   DEFAULT_TYPES,
+  bookForGuest,
   bookSlot,
   cancelSlot,
   effectiveWindow,
   offerSlot,
+  releaseBooking,
+  releaseAllUpcoming,
   rescheduleSlot,
   seedState,
   updateOrg,
   updateSettings,
   verifyPassword,
   visibleSlots,
-  slotsForGuest,
+  guestSlots,
+  bookingsForGuest,
+  bookingOf,
+  canBook,
+  confirmedBooking,
+  cancellationsFor,
   slotsForHost,
   windowProblem,
   windowViolation,
@@ -23,7 +31,10 @@ import {
   type Slot,
 } from "@/mocks/db";
 
-/** Two hosts, two candidates, one open and one booked slot in a weekday working window. */
+/**
+ * Two hosts, two candidates, one free slot and one held by guest-2 — both mentoring/office
+ * hours, so guest-1 (an employee) may reserve the free one.
+ */
 function fixture(): DemoState {
   const slots: Slot[] = [
     {
@@ -39,25 +50,42 @@ function fixture(): DemoState {
       hostId: "u-host-1",
       start: "2030-01-08T11:00:00Z",
       end: "2030-01-08T12:00:00Z",
-      status: "booked",
-      bookedBy: "u-guest-2",
+      status: "open",
       typeId: "t-office",
     },
   ];
-  return { ...seedState(), slots, settings: {}, org: { ...DEFAULT_ORG } };
+  const s: DemoState = {
+    ...seedState(),
+    slots,
+    bookings: [
+      {
+        id: "b-taken",
+        slotId: "s-taken",
+        userId: "u-guest-2",
+        status: "confirmed",
+        createdAt: "2030-01-01T00:00:00.000Z",
+      },
+    ],
+    cancellations: [],
+    settings: {},
+    org: { ...DEFAULT_ORG },
+  };
+  return s;
 }
 
 /** The same people and org window, but no slots: isolates the window rules from booking history. */
 function emptyFixture(): DemoState {
-  return { ...seedState(), slots: [] };
+  return { ...seedState(), slots: [], bookings: [], cancellations: [] };
 }
 
 describe("booking rules", () => {
   it("guest can reserve an open slot", () => {
-    expect(bookSlot(fixture(), "u-guest-1", "s-open").bookedBy).toBe("u-guest-1");
+    const booking = bookSlot(fixture(), "u-guest-1", "s-open");
+    expect(booking.userId).toBe("u-guest-1");
+    expect(booking.status).toBe("confirmed");
   });
-  it("guest cannot reserve an already booked slot", () => {
-    expect(() => bookSlot(fixture(), "u-guest-1", "s-taken")).toThrow();
+  it("guest cannot reserve a slot someone already holds", () => {
+    expect(() => bookSlot(fixture(), "u-guest-1", "s-taken")).toThrow(/no longer available/);
   });
   it("host cannot reserve time", () => {
     expect(() => bookSlot(fixture(), "u-host-1", "s-open")).toThrow();
@@ -67,25 +95,263 @@ describe("booking rules", () => {
       offerSlot(seedState(), "u-guest-1", "2030-01-01T09:00:00Z", "2030-01-01T10:00:00Z"),
     ).toThrow();
   });
-  it("only the owning host can reschedule a booked slot, and the booking is kept", () => {
+  it("only the owning host can reschedule a slot, and the booking stays with its guest", () => {
     const s = fixture();
     const to = ["2030-01-08T14:00:00Z", "2030-01-08T15:00:00Z"] as const;
     expect(() => rescheduleSlot(s, "u-guest-2", "s-taken", ...to)).toThrow();
     expect(() => rescheduleSlot(s, "u-host-2", "s-taken", ...to)).toThrow();
-    expect(rescheduleSlot(s, "u-host-1", "s-taken", ...to).bookedBy).toBe("u-guest-2");
+    rescheduleSlot(s, "u-host-1", "s-taken", ...to);
+    expect(bookingOf(s, "u-guest-2", "s-taken")?.status).toBe("confirmed");
   });
-  it("only the owning host can cancel, reason optional", () => {
-    const s = fixture();
-    expect(() => cancelSlot(s, "u-guest-2", "s-taken")).toThrow();
-    expect(cancelSlot(s, "u-host-1", "s-taken").cancelReason).toBeUndefined();
-    expect(cancelSlot(s, "u-host-1", "s-open", "Sick").cancelReason).toBe("Sick");
+  it("only the owning host can withdraw availability, reason optional", () => {
+    expect(() => cancelSlot(fixture(), "u-guest-2", "s-taken")).toThrow();
+    expect(cancelSlot(fixture(), "u-host-1", "s-open").cancelReason).toBeUndefined();
+    expect(cancelSlot(fixture(), "u-host-1", "s-open", "Sick").cancelReason).toBe("Sick");
   });
   it("a candidate sees open time plus only their own appointments", () => {
     const s = fixture();
-    cancelSlot(s, "u-host-1", "s-taken");
-    // Owned by guest-2: visible to them, including the cancellation.
+    // guest-2 holds s-taken; guest-1 may only see the free slot.
     expect(visibleSlots(s, "u-guest-2").map((x) => x.id)).toEqual(["s-open", "s-taken"]);
-    // Everyone else's booking is not theirs to see.
+    expect(visibleSlots(s, "u-guest-1").map((x) => x.id)).toEqual(["s-open"]);
+  });
+});
+
+describe("a candidate can cancel their own booking", () => {
+  it("returns the time to the pool and keeps a record of who cancelled and why", () => {
+    const s = fixture();
+    releaseBooking(s, "u-guest-2", "b-taken", "Something came up");
+    // The time is free again, so someone else in the pool can reserve it.
+    expect(
+      canBook(
+        s,
+        s.users.find((u) => u.id === "u-guest-1")!,
+        s.slots[1]!,
+      ),
+    ).toBe(true);
+    expect(confirmedBooking(s, "s-taken")).toBeUndefined();
+    expect(bookSlot(s, "u-guest-1", "s-taken").userId).toBe("u-guest-1");
+    // The record survives: the booking stays, cancelled, with a cancellation pointing at it.
+    const cancelled = s.bookings.find((b) => b.id === "b-taken")!;
+    expect(cancelled.status).toBe("cancelled");
+    const record = cancellationsFor(s, "s-taken").find((c) => c.bookingId === "b-taken")!;
+    expect(record).toMatchObject({
+      by: "guest",
+      userId: "u-guest-2",
+      name: "Ben Okafor",
+      scope: "booking",
+      reason: "Something came up",
+    });
+  });
+
+  it("keeps the cancellation on the candidate's own record after the slot is taken", () => {
+    const s = fixture();
+    releaseBooking(s, "u-guest-2", "b-taken", "Something came up");
+    bookSlot(s, "u-guest-1", "s-taken");
+    const mine = guestSlots(s, "u-guest-2").find((v) => v.slot.id === "s-taken")!;
+    expect(mine.booking).toBeUndefined();
+    expect(mine.cancelledBooking?.status).toBe("cancelled");
+    expect(mine.cancelledReason).toBe("Something came up");
+    expect(bookingsForGuest(s, "u-guest-2").some((b) => b.id === "b-taken")).toBe(true);
+  });
+
+  it("nobody else can cancel a booking they do not hold", () => {
+    const s = fixture();
+    expect(() => releaseBooking(s, "u-guest-1", "b-taken")).toThrow(/Only the person/);
+    expect(() => releaseBooking(s, "u-host-1", "b-taken")).toThrow();
+  });
+
+  it("cannot cancel the same booking twice", () => {
+    const s = fixture();
+    releaseBooking(s, "u-guest-2", "b-taken");
+    expect(() => releaseBooking(s, "u-guest-2", "b-taken")).toThrow(/Already cancelled/);
+  });
+
+  it("does not resurrect time the host has withdrawn", () => {
+    const s = fixture();
+    cancelSlot(s, "u-host-1", "s-taken", "Panel cancelled");
+    // The host's withdrawal has already cancelled the booking and kept both records.
+    expect(s.slots.find((x) => x.id === "s-taken")?.status).toBe("cancelled");
+    expect(s.bookings.find((b) => b.id === "b-taken")?.status).toBe("cancelled");
+    expect(
+      cancellationsFor(s, "s-taken")
+        .map((c) => c.scope)
+        .sort(),
+    ).toEqual(["availability", "booking"]);
+    expect(() => releaseBooking(s, "u-guest-2", "b-taken")).toThrow(/Already cancelled/);
+  });
+});
+
+describe("withdrawing from everything upcoming", () => {
+  /** guest-4 holds three interviews, one of which is already in the past. */
+  function loop(): DemoState {
+    const s = seedState();
+    const past = new Date(Date.now() - 86400000).toISOString();
+    const later = (d: number) => new Date(Date.now() + d * 86400000).toISOString();
+    const mk = (id: string, start: string): Slot => ({
+      id,
+      hostId: "u-host-1",
+      start,
+      end: new Date(Date.parse(start) + 3600000).toISOString(),
+      status: "open",
+      typeId: "t-interview",
+    });
+    s.slots = [mk("s-past", past), mk("s-soon", later(2)), mk("s-later", later(9))];
+    s.bookings = [
+      { id: "b-past", slotId: "s-past", userId: "u-guest-4", status: "confirmed", createdAt: past },
+      { id: "b-soon", slotId: "s-soon", userId: "u-guest-4", status: "confirmed", createdAt: past },
+      {
+        id: "b-later",
+        slotId: "s-later",
+        userId: "u-guest-4",
+        status: "confirmed",
+        createdAt: past,
+      },
+    ];
+    s.cancellations = [];
+    return s;
+  }
+
+  it("cancels every upcoming booking, giving all that time back", () => {
+    const s = loop();
+    const now = Date.now();
+    const released = releaseAllUpcoming(s, "u-guest-4", "u-guest-4", "Took another offer", now);
+    expect(released.map((b) => b.id).sort()).toEqual(["b-later", "b-soon"]);
+    // The past appointment is history: it is left as it was.
+    expect(s.bookings.find((b) => b.id === "b-past")?.status).toBe("confirmed");
+    for (const id of ["s-soon", "s-later"]) expect(confirmedBooking(s, id)).toBeUndefined();
+    // One record per booking, each pointing at its own booking and slot.
+    const mine = s.cancellations.filter((c) => c.by === "guest");
+    expect(mine).toHaveLength(2);
+    expect(mine.map((c) => c.bookingId).sort()).toEqual(["b-later", "b-soon"]);
+    expect(mine.every((c) => c.reason === "Took another offer")).toBe(true);
+  });
+
+  it("an admin can cancel a candidate's upcoming bookings on their behalf", () => {
+    const s = loop();
+    const released = releaseAllUpcoming(s, "u-admin", "u-guest-4", "Candidate withdrew");
+    expect(released).toHaveLength(2);
+    expect(s.cancellations.filter((c) => c.by === "admin")).toHaveLength(2);
+    // Recorded against the candidate, so their own record still shows it.
+    expect(bookingsForGuest(s, "u-guest-4").filter((b) => b.status === "cancelled")).toHaveLength(
+      2,
+    );
+  });
+
+  it("not just anyone can cancel someone else's upcoming bookings", () => {
+    const s = loop();
+    expect(() => releaseAllUpcoming(s, "u-guest-1", "u-guest-4")).toThrow(
+      /Only an admin can cancel another person/,
+    );
+  });
+});
+
+describe("an admin can reserve time for an existing person", () => {
+  function withInterview(): DemoState {
+    const s = fixture();
+    s.slots.push({
+      id: "s-interview",
+      hostId: "u-host-1",
+      start: "2030-01-08T13:00:00Z",
+      end: "2030-01-08T14:00:00Z",
+      status: "open",
+      typeId: "t-interview",
+    });
+    return s;
+  }
+
+  it("books a free slot onto the person's own diary, crediting the admin", () => {
+    const s = withInterview();
+    const booking = bookForGuest(s, "u-admin", "u-guest-4", "s-interview", "Interview · round 1");
+    expect(booking).toMatchObject({
+      userId: "u-guest-4",
+      slotId: "s-interview",
+      status: "confirmed",
+      createdBy: "u-admin",
+      summary: "Interview · round 1",
+    });
+    // It shows on their diary exactly as if they had booked it.
+    expect(visibleSlots(s, "u-guest-4").map((x) => x.id)).toContain("s-interview");
+    expect(confirmedBooking(s, "s-interview")?.userId).toBe("u-guest-4");
+  });
+
+  it("an admin can cancel what they booked later, like any other booking", () => {
+    const s = withInterview();
+    const booking = bookForGuest(s, "u-admin", "u-guest-4", "s-interview", "Interview · round 1");
+    releaseBooking(s, "u-admin", booking.id, "Cancelled on their behalf");
+    const record = cancellationsFor(s, "s-interview").find((c) => c.bookingId === booking.id)!;
+    expect(record.by).toBe("admin");
+    expect(confirmedBooking(s, "s-interview")).toBeUndefined();
+  });
+
+  it("still respects who the time is offered to", () => {
+    const s = withInterview();
+    // An employee cannot be put into an interview round.
+    expect(() => bookForGuest(s, "u-admin", "u-guest-1", "s-interview", "Interview")).toThrow(
+      /for interview candidates/,
+    );
+    // A candidate cannot be put into mentoring.
+    expect(() => bookForGuest(s, "u-admin", "u-guest-4", "s-open", "Mentoring")).toThrow(
+      /only book interview/,
+    );
+  });
+
+  it("refuses a slot that is already held, or a person who is a not participant", () => {
+    const s = withInterview();
+    expect(() => bookForGuest(s, "u-admin", "u-guest-4", "s-taken", "Interview")).toThrow(
+      /no longer available/,
+    );
+    expect(() => bookForGuest(s, "u-admin", "u-host-2", "s-interview", "Interview")).toThrow(
+      /Only reserving participants/,
+    );
+  });
+
+  it("only an admin may reserve for someone else", () => {
+    const s = withInterview();
+    expect(() => bookForGuest(s, "u-guest-1", "u-guest-4", "s-interview", "Interview")).toThrow(
+      /Only an admin/,
+    );
+  });
+
+  it("requires saying what the time is for", () => {
+    const s = withInterview();
+    expect(() => bookForGuest(s, "u-admin", "u-guest-4", "s-interview", "  ")).toThrow(
+      /what the time is for/,
+    );
+  });
+});
+
+describe("only the right audience can book a slot", () => {
+  function withInterview(): DemoState {
+    const s = fixture();
+    s.slots.push({
+      id: "s-interview",
+      hostId: "u-host-1",
+      start: "2030-01-08T13:00:00Z",
+      end: "2030-01-08T14:00:00Z",
+      status: "open",
+      typeId: "t-interview",
+    });
+    return s;
+  }
+
+  it("an external candidate cannot book mentoring or office hours", () => {
+    const s = withInterview();
+    expect(() => bookSlot(s, "u-guest-4", "s-open")).toThrow(/only book interview time/);
+    expect(() => bookSlot(s, "u-guest-4", "s-taken")).toThrow();
+    expect(bookSlot(s, "u-guest-4", "s-interview").userId).toBe("u-guest-4");
+  });
+
+  it("an employee cannot book interview time", () => {
+    const s = withInterview();
+    expect(() => bookSlot(s, "u-guest-1", "s-interview")).toThrow(/for interview candidates/);
+    expect(bookSlot(s, "u-guest-1", "s-open").userId).toBe("u-guest-1");
+  });
+
+  it("time offered to the wrong audience is not even listed to them", () => {
+    const s = withInterview();
+    // The candidate sees the interview they can take, never the employees' mentoring.
+    expect(visibleSlots(s, "u-guest-4").map((x) => x.id)).toEqual(["s-interview"]);
+    // The employee sees mentoring, never the interview.
     expect(visibleSlots(s, "u-guest-1").map((x) => x.id)).toEqual(["s-open"]);
   });
 });
@@ -422,19 +688,24 @@ describe("admin overview", () => {
     const starts = mine.map((x) => x.start);
     expect(starts).toEqual([...starts].sort((a, b) => a.localeCompare(b)));
 
-    const theirs = slotsForGuest(s, "u-guest-4");
+    const theirs = bookingsForGuest(s, "u-guest-4");
     expect(theirs.length).toBeGreaterThan(0);
-    expect(theirs.every((x) => x.bookedBy === "u-guest-4")).toBe(true);
+    expect(theirs.every((x) => x.userId === "u-guest-4")).toBe(true);
   });
 
   it("counts what is waiting, upcoming, lapsed and cancelled", () => {
     const s = seedState();
     const now = Date.now();
-    const all = s.slots.filter((x) => !!x.bookedBy);
-    expect(all.some((x) => x.status === "cancelled")).toBe(true);
-    // The seed has open time to reserve and bookings still in the future.
+    expect(s.bookings.some((b) => b.status === "cancelled")).toBe(true);
+    // The seed has free time to reserve and bookings still in the future.
     expect(s.slots.some((x) => x.status === "open")).toBe(true);
-    expect(all.some((x) => x.status === "booked" && Date.parse(x.start) > now)).toBe(true);
+    expect(
+      s.bookings.some(
+        (b) =>
+          b.status === "confirmed" &&
+          Date.parse(s.slots.find((x) => x.id === b.slotId)!.start) > now,
+      ),
+    ).toBe(true);
   });
 });
 
@@ -470,7 +741,7 @@ describe("admin outreach diary", () => {
     const s = withScreeningSlot();
     expect(() => bookSlot(s, "u-guest-1", "s-screen", contact)).toThrow(/Only an admin/);
     const booked = bookSlot(s, "u-admin", "s-screen", contact);
-    expect(booked.status).toBe("booked");
+    expect(booked.status).toBe("confirmed");
     expect(booked.outreach).toEqual({
       name: "Ana Silva",
       email: "ana@example.com",
@@ -494,7 +765,6 @@ describe("admin outreach diary", () => {
     // admin's other screening slots.
     const hers = visibleSlots(s, "ana@example.com").map((x) => x.id);
     expect(hers).toContain("s-screen");
-    expect(hers).toContain("s-open");
     // But it is not offered to any other candidate.
     expect(visibleSlots(s, "u-guest-1").map((x) => x.id)).not.toContain("s-screen");
   });
@@ -540,7 +810,7 @@ describe("outreach brings a candidate into the system", () => {
       kind: "candidate",
     });
     // The booking now belongs to that account, not to a bare email.
-    expect(booked.bookedBy).toBe(added.id);
+    expect(booked.userId).toBe(added.id);
     expect(visibleSlots(s, added.id).map((x) => x.id)).toContain("s-screen");
   });
 

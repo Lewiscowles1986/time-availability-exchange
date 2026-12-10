@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { STATE_VERSION, blankState, seedState, windowProblem } from "@/mocks/db";
+import {
+  STATE_VERSION,
+  blankState,
+  cancellationsFor,
+  confirmedBooking,
+  seedState,
+  windowProblem,
+} from "@/mocks/db";
 import { dayKey } from "@/lib/time";
 
 describe("demo seed", () => {
@@ -39,10 +46,19 @@ describe("demo seed", () => {
     }
   });
 
-  it("every guest has a booked (or cancelled) appointment of their own", () => {
+  it("every guest has a booking of their own, live or cancelled", () => {
     const guests = state.users.filter((u) => u.role === "guest").map((u) => u.id);
     for (const id of guests) {
-      expect(state.slots.some((s) => s.bookedBy === id)).toBe(true);
+      expect(state.bookings.some((b) => b.userId === id)).toBe(true);
+    }
+  });
+
+  it("never leaves a slot with more than one confirmed booking", () => {
+    for (const slot of state.slots) {
+      const confirmed = state.bookings.filter(
+        (b) => b.slotId === slot.id && b.status === "confirmed",
+      );
+      expect(confirmed.length).toBeLessThanOrEqual(1);
     }
   });
 
@@ -53,7 +69,9 @@ describe("demo seed", () => {
     );
     expect(employees.length).toBeGreaterThan(0);
     for (const e of employees) {
-      const types = state.slots.filter((s) => s.bookedBy === e.id).map((s) => s.typeId);
+      const types = state.bookings
+        .filter((b) => b.userId === e.id)
+        .map((b) => state.slots.find((s) => s.id === b.slotId)?.typeId);
       expect(types).not.toContain("t-interview");
       expect(types.every((t) => t === "t-mentoring" || t === "t-office")).toBe(true);
     }
@@ -65,32 +83,77 @@ describe("demo seed", () => {
     );
     expect(candidates.length).toBeGreaterThan(0);
     for (const c of candidates) {
-      const mine = state.slots.filter((s) => s.bookedBy === c.id);
+      const mine = state.bookings.filter((b) => b.userId === c.id);
       expect(mine.length).toBeGreaterThan(0);
-      expect(mine.every((s) => s.typeId === "t-interview")).toBe(true);
-      // Each round says which stage it is, so "Interviews" never appears bare.
-      for (const s of mine) expect(s.summary).toMatch(/Interview · .+ \(round \d of \d\)/);
+      for (const b of mine) {
+        expect(state.slots.find((s) => s.id === b.slotId)?.typeId).toBe("t-interview");
+        // Each round says which stage it is, so "Interviews" never appears bare.
+        expect(b.summary).toMatch(/Interview · .+ \(round \d of \d\)/);
+      }
     }
   });
 
   it("an interview loop's rounds are in order and weeks apart", () => {
-    const candidate = state.slots
-      .filter((s) => s.bookedBy === "u-guest-4")
-      .sort((a, b) => a.start.localeCompare(b.start));
-    expect(candidate.length).toBeGreaterThan(1);
-    const rounds = candidate.map((s) => Number(/round (\d)/.exec(s.summary ?? "")?.[1]));
+    const mine = state.bookings
+      .filter((b) => b.userId === "u-guest-4")
+      .map((b) => ({ booking: b, slot: state.slots.find((s) => s.id === b.slotId)! }))
+      .sort((a, b) => a.slot.start.localeCompare(b.slot.start));
+    expect(mine.length).toBeGreaterThan(1);
+    const rounds = mine.map((x) => Number(/round (\d)/.exec(x.booking.summary ?? "")?.[1]));
     expect(rounds).toEqual([...rounds].sort((a, b) => a - b));
-    for (let i = 1; i < candidate.length; i++) {
+    for (let i = 1; i < mine.length; i++) {
       const gapDays =
-        (Date.parse(candidate[i]!.start) - Date.parse(candidate[i - 1]!.start)) / 86400000;
+        (Date.parse(mine[i]!.slot.start) - Date.parse(mine[i - 1]!.slot.start)) / 86400000;
       expect(gapDays).toBeGreaterThanOrEqual(14);
     }
   });
 
   it("includes cancellations with a reason so the cancelled state is visible", () => {
-    const cancelled = state.slots.filter((s) => s.status === "cancelled");
+    const cancelled = state.cancellations;
     expect(cancelled.length).toBeGreaterThan(0);
-    expect(cancelled.every((s) => !!s.cancelReason)).toBe(true);
+    expect(cancelled.every((c) => !!c.reason)).toBe(true);
+    // Each points at a real booking and a real slot, and the booking agrees it was cancelled.
+    for (const c of cancelled) {
+      expect(state.slots.some((s) => s.id === c.slotId)).toBe(true);
+      expect(c.bookingId).toBeTruthy();
+      expect(state.bookings.find((b) => b.id === c.bookingId)?.status).toBe("cancelled");
+      expect(cancellationsFor(state, c.slotId)).toContainEqual(c);
+    }
+  });
+
+  it("a cancelled booking's slot is free again unless the host withdrew it", () => {
+    for (const c of state.cancellations.filter((x) => x.scope === "booking")) {
+      const slot = state.slots.find((s) => s.id === c.slotId)!;
+      expect(confirmedBooking(state, slot.id)).toBeUndefined();
+      // A guest giving up returns the time; a host pulling the window withdraws it too.
+      expect(slot.status).toBe(c.by === "host" ? "cancelled" : "open");
+    }
+  });
+
+  it("includes past screening calls for the admin, so the overview has history", () => {
+    const past = state.slots.filter(
+      (s) => s.hostId === "u-admin" && Date.parse(s.end) < Date.now(),
+    );
+    expect(past.length).toBeGreaterThanOrEqual(3);
+    const heldEarlier = state.bookings.filter(
+      (b) => past.some((s) => s.id === b.slotId) && b.status === "confirmed",
+    );
+    // Some already happened, and one was given up.
+    expect(heldEarlier.length).toBeGreaterThan(0);
+    expect(
+      state.bookings.some((b) => past.some((s) => s.id === b.slotId) && b.status === "cancelled"),
+    ).toBe(true);
+    // Screening is outreach, before someone is in the system: the person is on the booking,
+    // not an interview candidate who should only ever hold interview rounds.
+    for (const b of heldEarlier) expect(b.outreach).toBeTruthy();
+    // And some offered time simply went by untaken.
+    expect(past.some((s) => !state.bookings.some((b) => b.slotId === s.id))).toBe(true);
+  });
+
+  it("includes past appointments for the hosts too, not just the future", () => {
+    expect(state.slots.some((s) => s.hostId !== "u-admin" && Date.parse(s.end) < Date.now())).toBe(
+      true,
+    );
   });
 
   it("leaves open windows to reserve", () => {
