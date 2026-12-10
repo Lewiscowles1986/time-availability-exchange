@@ -1,8 +1,19 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
+import { toast } from "sonner";
 import { CalendarClock, CalendarX, Clock, Inbox, PhoneCall, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import type { Slot, User } from "@/mocks/db";
-import { useAdminOverview } from "@/lib/api";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import type { Booking, Slot, User } from "@/mocks/db";
+import { useAdminOverview, useSlotActions } from "@/lib/api";
 import { fmtDay, fmtTime } from "@/lib/time";
 
 /**
@@ -11,23 +22,37 @@ import { fmtDay, fmtTime } from "@/lib/time";
  */
 export function AdminView({ onOpenDiary }: { onOpenDiary?: () => void } = {}) {
   const { data, isLoading } = useAdminOverview();
+  const [cancelling, setCancelling] = useState<{ guest: User; count: number } | null>(null);
   const now = Date.now();
 
   const summary = useMemo(() => {
     const bookings = data?.bookings ?? [];
-    const open = (data?.hosts ?? []).flatMap((h) => h.slots).filter((s) => s.status === "open");
+    // Live bookings only: a cancelled one no longer occupies its slot.
+    const live = bookings.filter((x) => x.booking.status !== "cancelled");
+    const open = (data?.hosts ?? [])
+      .flatMap((h) => h.slots)
+      .filter((s) => s.status === "open" && !live.some((x) => x.slot.id === s.id));
     const screening = (data?.hosts ?? [])
       .filter((h) => h.host.role === "admin")
       .flatMap((h) => h.slots)
-      .filter((s) => s.status === "open" && s.typeId === "t-screening");
-    const upcoming = bookings.filter(
-      (b) => Date.parse(b.slot.start) >= now && b.slot.status !== "cancelled",
-    );
-    const lapsed = bookings.filter(
-      (b) => Date.parse(b.slot.end) < now && b.slot.status !== "cancelled",
-    );
-    const cancelled = bookings.filter((b) => b.slot.status === "cancelled");
-    return { open, screening, upcoming, lapsed, cancelled };
+      .filter(
+        (s) =>
+          s.status === "open" &&
+          s.typeId === "t-screening" &&
+          !live.some((x) => x.slot.id === s.id),
+      );
+    const upcoming = live.filter((b) => Date.parse(b.slot.start) >= now);
+    // A booking whose time has passed is history, not something still coming up.
+    const held = live.filter((b) => Date.parse(b.slot.end) < now);
+    // Time that simply went by without anyone taking it — a no-show by omission.
+    const lapsedOpen = (data?.hosts ?? [])
+      .flatMap((h) => h.slots)
+      .filter(
+        (s) =>
+          s.status === "open" && Date.parse(s.end) < now && !live.some((x) => x.slot.id === s.id),
+      );
+    const cancelled = bookings.filter((x) => x.booking.status === "cancelled");
+    return { open, screening, upcoming, held, lapsedOpen, cancelled };
   }, [data, now]);
 
   if (isLoading) return <p className="text-muted-foreground">Loading the overview…</p>;
@@ -70,8 +95,8 @@ export function AdminView({ onOpenDiary }: { onOpenDiary?: () => void } = {}) {
         <Stat
           icon={CalendarX}
           label="Lapsed"
-          value={summary.lapsed.length}
-          hint="Past their slot, never actioned"
+          value={summary.lapsedOpen.length}
+          hint="Time offered that nobody took"
         />
         <Stat icon={Users} label="Candidates" value={data.guests.length} hint="Reserving time" />
       </div>
@@ -83,26 +108,48 @@ export function AdminView({ onOpenDiary }: { onOpenDiary?: () => void } = {}) {
         </p>
         <ul className="grid gap-3 sm:grid-cols-2">
           {data.hosts.map(({ host, slots }) => (
-            <HostLine key={host.id} host={host} slots={slots} now={now} />
+            <HostLine
+              key={host.id}
+              host={host}
+              slots={slots}
+              now={now}
+              held={
+                new Set(
+                  data.bookings
+                    .filter((b) => b.booking.status !== "cancelled")
+                    .map((b) => b.slot.id),
+                )
+              }
+            />
           ))}
         </ul>
       </section>
 
       <section className="rounded-xl border border-border bg-card p-4 sm:p-5">
-        <h2 className="font-display text-xl">Lapsed and cancelled</h2>
+        <h2 className="font-display text-xl">History</h2>
         <p className="mb-4 text-sm text-muted-foreground">
-          Bookings whose slot has passed, and those that were pulled. An admin can look, not change
-          them.
+          Calls that have already happened, bookings that were given up, and offered time nobody
+          took. An admin can look, not change them.
         </p>
-        {summary.lapsed.length + summary.cancelled.length === 0 ? (
+        {summary.held.length + summary.cancelled.length + summary.lapsedOpen.length === 0 ? (
           <p className="rounded-lg border border-dashed border-border p-6 text-center text-muted-foreground">
-            Nothing lapsed or cancelled.
+            Nothing in the history yet.
           </p>
         ) : (
           <ul className="space-y-2">
-            {[...summary.lapsed, ...summary.cancelled].map(({ slot, guest }) => (
+            {[...summary.held, ...summary.cancelled]
+              .sort((a, b) => b.slot.start.localeCompare(a.slot.start))
+              .map(({ booking, slot, guest }) => (
+                <li key={booking.id}>
+                  <BookingRow booking={booking} slot={slot} guest={guest} tone="muted" />
+                </li>
+              ))}
+            {summary.lapsedOpen.map((slot) => (
               <li key={slot.id}>
-                <BookingRow slot={slot} guest={guest} tone="muted" />
+                <LapsedRow
+                  slot={slot}
+                  host={data.hosts.find((h) => h.host.id === slot.hostId)?.host}
+                />
               </li>
             ))}
           </ul>
@@ -116,26 +163,41 @@ export function AdminView({ onOpenDiary }: { onOpenDiary?: () => void } = {}) {
         </p>
         <ul className="space-y-4">
           {data.guests.map((guest) => {
-            const mine = data.bookings.filter((b) => b.guest.id === guest.id);
+            const mine = data.bookings.filter((b) => b.guest?.id === guest.id);
+            const upcoming = mine.filter(
+              (b) => b.booking.status !== "cancelled" && Date.parse(b.slot.start) > now,
+            );
             return (
               <li key={guest.id}>
-                <p className="font-medium">
-                  {guest.name}{" "}
-                  <span className="text-sm font-normal text-muted-foreground">
-                    · {guest.position}
-                    {guest.location ? ` · ${guest.location}` : ""}
-                    {guest.phone ? ` · ${guest.phone}` : ""}
-                  </span>
-                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-medium">
+                    {guest.name}{" "}
+                    <span className="text-sm font-normal text-muted-foreground">
+                      · {guest.position}
+                      {guest.location ? ` · ${guest.location}` : ""}
+                      {guest.phone ? ` · ${guest.phone}` : ""}
+                    </span>
+                  </p>
+                  {upcoming.length > 0 && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="text-destructive"
+                      onClick={() => setCancelling({ guest, count: upcoming.length })}
+                    >
+                      <CalendarX /> Cancel upcoming
+                    </Button>
+                  )}
+                </div>
                 {mine.length === 0 ? (
                   <p className="text-sm text-muted-foreground">Nothing booked yet.</p>
                 ) : (
                   <ul className="mt-1 space-y-1">
-                    {mine.map(({ slot }) => (
-                      <li key={slot.id} className="text-sm text-muted-foreground">
-                        {slot.summary ?? "Booking"} · {fmtDay(slot.start, "UTC")} at{" "}
+                    {mine.map(({ booking, slot }) => (
+                      <li key={booking.id} className="text-sm text-muted-foreground">
+                        {booking.summary ?? "Booking"} · {fmtDay(slot.start, "UTC")} at{" "}
                         {fmtTime(slot.start, "UTC")}
-                        {slot.status === "cancelled" ? " — cancelled" : ""}
+                        {booking.status === "cancelled" ? " — cancelled" : ""}
                       </li>
                     ))}
                   </ul>
@@ -145,7 +207,76 @@ export function AdminView({ onOpenDiary }: { onOpenDiary?: () => void } = {}) {
           })}
         </ul>
       </section>
+      {cancelling && (
+        <CancelGuestDialog
+          guest={cancelling.guest}
+          count={cancelling.count}
+          onClose={() => setCancelling(null)}
+        />
+      )}
     </div>
+  );
+}
+
+/** An admin cancels what a candidate still has coming up, on their behalf. */
+function CancelGuestDialog({
+  guest,
+  count,
+  onClose,
+}: {
+  guest: User;
+  count: number;
+  onClose: () => void;
+}) {
+  const { releaseAll } = useSlotActions();
+  const [reason, setReason] = useState("");
+  const save = (e: React.FormEvent) => {
+    e.preventDefault();
+    releaseAll.mutate(
+      { guestId: guest.id, reason },
+      {
+        onSuccess: (books) => {
+          toast(`${books.length} of ${guest.name}'s appointments cancelled`, {
+            description: "The time is back in the pool for someone else.",
+          });
+          onClose();
+        },
+        onError: (e) => toast.error(e instanceof Error ? e.message : "Something went wrong"),
+      },
+    );
+  };
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent>
+        <form onSubmit={save} className="space-y-4">
+          <DialogHeader>
+            <DialogTitle>Cancel {guest.name}'s upcoming appointments</DialogTitle>
+            <DialogDescription>
+              This cancels the {count} appointments {guest.name} still has to come and returns the
+              time to the pool. Past appointments are left alone, and each cancellation is kept on
+              their record.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <Label htmlFor="admin-cancel-reason">Reason (optional)</Label>
+            <Textarea
+              id="admin-cancel-reason"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              placeholder="Let them know why…"
+            />
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={onClose}>
+              Keep them
+            </Button>
+            <Button type="submit" variant="destructive" disabled={releaseAll.isPending}>
+              Cancel {count} appointments
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -171,11 +302,25 @@ function Stat({
   );
 }
 
-function HostLine({ host, slots, now }: { host: User; slots: Slot[]; now: number }) {
+function HostLine({
+  host,
+  slots,
+  now,
+  held,
+}: {
+  host: User;
+  slots: Slot[];
+  now: number;
+  held: Set<string>;
+}) {
   const live = slots.filter((s) => s.status !== "cancelled");
-  const open = live.filter((s) => s.status === "open");
-  const booked = live.filter((s) => s.status === "booked");
-  const lapsed = booked.filter((s) => Date.parse(s.end) < now);
+  const booked = live.filter((s) => held.has(s.id));
+  const open = live.filter((s) => !held.has(s.id));
+  // Lapsed here means time that was offered and simply went by untaken.
+  const lapsed = open.filter((s) => Date.parse(s.end) < now);
+  const past = booked.filter((s) => Date.parse(s.end) < now);
+  // Offer the next time still to come, never one that has already gone by.
+  const next = open.find((s) => Date.parse(s.start) >= now);
   const hours = (list: Slot[]) =>
     Math.round(
       list.reduce((a, s) => a + (Date.parse(s.end) - Date.parse(s.start)) / 3600000, 0) * 10,
@@ -184,32 +329,58 @@ function HostLine({ host, slots, now }: { host: User; slots: Slot[]; now: number
     <li className="rounded-lg border border-border px-3 py-2">
       <p className="font-medium">{host.name}</p>
       <p className="text-sm text-muted-foreground">
-        {open.length} open ({hours(open)}h) · {booked.length} booked ({hours(booked)}h)
+        {open.length - lapsed.length} open ({hours(open.filter((s) => Date.parse(s.end) >= now))}h)
+        · {booked.length - past.length} booked (
+        {hours(booked.filter((s) => Date.parse(s.end) >= now))}h)
+        {past.length ? ` · ${past.length} held` : ""}
         {lapsed.length ? ` · ${lapsed.length} lapsed` : ""}
       </p>
-      {open.length > 0 && (
+      {next && (
         <p className="mt-1 text-xs text-muted-foreground">
-          Next free: {fmtDay(open[0]!.start, "UTC")} at {fmtTime(open[0]!.start, "UTC")}
+          Next free: {fmtDay(next.start, "UTC")} at {fmtTime(next.start, "UTC")}
         </p>
       )}
     </li>
   );
 }
 
-function BookingRow({ slot, guest, tone }: { slot: Slot; guest: User; tone: "muted" }) {
+function BookingRow({
+  booking,
+  slot,
+  guest,
+  tone,
+}: {
+  booking: Booking;
+  slot: Slot;
+  guest: User | undefined;
+  tone: "muted";
+}) {
   return (
     <div
       className={`rounded-lg border border-border px-3 py-2 ${tone === "muted" ? "bg-muted text-muted-foreground" : ""}`}
     >
       <p className="font-medium">
         {fmtDay(slot.start, "UTC")}, {fmtTime(slot.start, "UTC")}–{fmtTime(slot.end, "UTC")} ·{" "}
-        {guest.name}
+        {booking.outreach?.name ?? guest?.name ?? booking.userId}
       </p>
       <p className="text-sm">
-        {slot.status === "cancelled"
-          ? `Cancelled by host${slot.cancelReason ? ` — “${slot.cancelReason}”` : ""}`
-          : (slot.summary ?? "Booking")}
+        {booking.status === "cancelled"
+          ? `Cancelled${booking.summary ? ` — ${booking.summary}` : ""}`
+          : `${booking.summary ?? "Booking"}${Date.parse(slot.end) < Date.now() ? " · held" : ""}`}
       </p>
+    </div>
+  );
+}
+
+/** Offered time that came and went without anyone reserving it. */
+function LapsedRow({ slot, host }: { slot: Slot; host: User | undefined }) {
+  return (
+    <div className="rounded-lg border border-dashed border-border bg-muted px-3 py-2 text-muted-foreground">
+      <p className="font-medium">
+        {fmtDay(slot.start, "UTC")}, {fmtTime(slot.start, "UTC")}–{fmtTime(slot.end, "UTC")} ·{" "}
+        {host?.name ?? slot.hostId}
+      </p>
+      <p className="text-sm">Offered but never taken</p>
     </div>
   );
 }

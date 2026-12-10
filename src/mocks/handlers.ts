@@ -20,8 +20,16 @@ import {
   seedState,
   visibleSlots,
   isAdminDiary,
-  slotsForGuest,
+  guestSlots,
+  bookingsForGuest,
+  bookingOf,
+  confirmedBooking,
+  cancellationsFor,
   slotsForHost,
+  hostDiary,
+  bookForGuest,
+  releaseBooking,
+  releaseAllUpcoming,
   hasPasskey,
   verifyPasskey,
   verifyPassword,
@@ -68,6 +76,9 @@ type Body = {
   locale?: string;
   /** Set when the admin books a screening call for a candidate who has no account yet. */
   outreach?: { name: string; email: string; phone: string };
+  /** Set when the admin reserves the slot for an existing person. */
+  guestId?: string;
+  summary?: string;
 };
 
 /** Who the demo login screen offers. Only this route exposes everyone at once, and only in this demo. */
@@ -127,10 +138,40 @@ export const handlers = [
       return HttpResponse.json(
         target.role === "host" || target.role === "admin"
           ? slotsForHost(s, who)
-          : slotsForGuest(s, who),
+          : guestSlots(s, who),
       );
     }
     return HttpResponse.json(visibleSlots(s, who));
+  }),
+  // A host's diary: their availability with the bookings and cancellations recorded on it.
+  http.get(api("/api/diary"), ({ request }) => {
+    const who = viewingAs(request) || uid(request);
+    const s = loadState();
+    const target = s.users.find((u) => u.id === who);
+    if (!target) return HttpResponse.json({ error: "Unknown person" }, { status: 404 });
+    const me = s.users.find((u) => u.id === uid(request));
+    if (isAdminDiary(s, who) && me?.role !== "admin")
+      return HttpResponse.json({ error: "That diary is private" }, { status: 403 });
+    // A guest has no diary of their own — they see a queue, via /api/slots/mine.
+    if (target.role === "guest")
+      return HttpResponse.json(
+        { error: "Only people offering time have a diary" },
+        { status: 400 },
+      );
+    return HttpResponse.json(hostDiary(s, who));
+  }),
+  // A guest's own view: what they hold, what they gave up, and the time they can reserve.
+  http.get(api("/api/slots/mine"), ({ request }) => {
+    const who = viewingAs(request) || uid(request);
+    const s = loadState();
+    const target = s.users.find((u) => u.id === who);
+    if (!target) return HttpResponse.json({ error: "Unknown person" }, { status: 404 });
+    if (target.role !== "guest")
+      return HttpResponse.json(
+        { error: "Only reserving participants have a queue" },
+        { status: 400 },
+      );
+    return HttpResponse.json(guestSlots(s, target.id));
   }),
   // Admin overview: everyone offering time, and every booking waiting on or past its slot.
   http.get(api("/api/overview"), ({ request }) => {
@@ -141,12 +182,18 @@ export const handlers = [
     const hosts = s.users
       .filter((u) => u.role === "host" || u.role === "admin")
       .map((host) => ({ host, slots: slotsForHost(s, host.id) }));
-    const bookings = s.slots
-      .filter((x) => !!x.bookedBy)
-      .map((slot) => ({ slot, guest: guests.find((g) => g.id === slot.bookedBy)! }))
-      .filter((b) => !!b.guest)
-      .sort((a, b) => a.slot.start.localeCompare(b.slot.start));
-    return HttpResponse.json({ guests, hosts, bookings });
+    // Everything anyone has reserved, live or given up, with the slot it refers to. A cancelled
+    // booking keeps its record here even after its time has gone back to the pool.
+    const bookings = s.bookings
+      .map((booking) => ({
+        booking,
+        slot: s.slots.find((x) => x.id === booking.slotId),
+        guest: guests.find((g) => g.id === booking.userId),
+      }))
+      .filter((x) => !!x.slot)
+      .sort((a, b) => a.slot!.start.localeCompare(b.slot!.start));
+    const cancellations = s.cancellations;
+    return HttpResponse.json({ guests, hosts, bookings, cancellations });
   }),
   http.post(api("/api/slots"), async ({ request }) => {
     if (viewingAs(request))
@@ -163,9 +210,19 @@ export const handlers = [
     );
   }),
   http.post(api("/api/slots/:id/book"), async ({ request, params }) => {
+    if (viewingAs(request))
+      return HttpResponse.json(
+        { error: "An admin can view this schedule, but not change it" },
+        { status: 403 },
+      );
     const b = (await request.json().catch(() => ({}))) as Body;
-    // An admin books outreach calls on someone else's behalf; that is never a read-only view.
-    return mutate((s) => bookSlot(s, uid(request), String(params["id"]), b.outreach));
+    // An admin books on someone else's behalf — an outreach call, or a booking for an existing
+    // person. That is never a read-only view.
+    return mutate((s) =>
+      b.guestId
+        ? bookForGuest(s, uid(request), b.guestId, String(params["id"]), b.summary ?? "")
+        : bookSlot(s, uid(request), String(params["id"]), b.outreach),
+    );
   }),
   http.patch(api("/api/slots/:id"), async ({ request, params }) => {
     if (viewingAs(request))
@@ -185,6 +242,29 @@ export const handlers = [
         { tz: b.tz, locale: b.locale },
       ),
     );
+  }),
+  // Cancel everything someone still has coming up — a candidate withdrawing from the loop,
+  // or an admin doing it for them.
+  http.post(api("/api/bookings/cancel-upcoming"), async ({ request }) => {
+    if (viewingAs(request))
+      return HttpResponse.json(
+        { error: "An admin can view this schedule, but not change it" },
+        { status: 403 },
+      );
+    const b = (await request.json().catch(() => ({}))) as Body & { guestId?: string };
+    return mutate((s) =>
+      releaseAllUpcoming(s, uid(request), b.guestId ?? "", b.reason, Date.now()),
+    );
+  }),
+  // A guest gives up a booking; the time comes back to the pool and the cancellation is kept.
+  http.post(api("/api/bookings/:id/cancel"), async ({ request, params }) => {
+    if (viewingAs(request))
+      return HttpResponse.json(
+        { error: "An admin can view this schedule, but not change it" },
+        { status: 403 },
+      );
+    const b = (await request.json().catch(() => ({}))) as Body;
+    return mutate((s) => releaseBooking(s, uid(request), String(params["id"]), b.reason));
   }),
   http.post(api("/api/slots/:id/cancel"), async ({ request, params }) => {
     if (viewingAs(request))

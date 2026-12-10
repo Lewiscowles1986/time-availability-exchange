@@ -1,5 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { DemoState, HostSettings, OrgSettings, Slot, User } from "@/mocks/db";
+import type {
+  Booking,
+  Cancellation,
+  DemoState,
+  HostDiary,
+  HostSettings,
+  OrgSettings,
+  Slot,
+  SlotView,
+  User,
+} from "@/mocks/db";
 import { useCurrentUser } from "@/hooks/use-current-user";
 
 // The API lives under the same base path the app is served from (e.g. /repo/api/...).
@@ -75,6 +85,7 @@ export function useSaveOrgSettings() {
   });
 }
 
+/** A host's own availability, or the admin's diary. */
 export function useSlots() {
   const { user } = useCurrentUser();
   const id = user?.id ?? "";
@@ -82,6 +93,28 @@ export function useSlots() {
     queryKey: ["slots", id],
     queryFn: () => req<Slot[]>("/api/slots", id),
     enabled: !!id,
+  });
+}
+
+/** A host's diary: availability plus every booking and cancellation ever recorded on it. */
+export function useHostDiary() {
+  const { user } = useCurrentUser();
+  const id = user?.id ?? "";
+  return useQuery({
+    queryKey: ["diary", id],
+    queryFn: () => req<HostDiary>("/api/diary", id),
+    enabled: !!id,
+  });
+}
+
+/** A guest's view: their own bookings (cancelled ones too) plus the time they can reserve. */
+export function useGuestSlots() {
+  const { user } = useCurrentUser();
+  const id = user?.id ?? "";
+  return useQuery({
+    queryKey: ["slots", "mine", id],
+    queryFn: () => req<SlotView[]>("/api/slots/mine", id),
+    enabled: !!id && user?.role === "guest",
   });
 }
 
@@ -94,7 +127,9 @@ export function useSlotActions() {
     tz: timezone,
     locale: typeof navigator === "undefined" ? "en" : navigator.language,
   });
-  const done = () => qc.invalidateQueries({ queryKey: ["slots"] });
+  // A write can change a host's diary, a guest's queue, the admin overview and settings, and the
+  // demo is small, so refresh every query rather than trying to enumerate which ones moved.
+  const done = () => qc.invalidateQueries();
   const post = (path: string, body: unknown, method = "POST") =>
     req<Slot>(path, id, { method, body: JSON.stringify(body) });
   return {
@@ -106,6 +141,18 @@ export function useSlotActions() {
     book: useMutation({
       mutationFn: (slotId: string) => post(`/api/slots/${slotId}/book`, {}),
       onSuccess: done,
+    }),
+    /** Admin only: reserve a slot for an existing person, on their diary. */
+    bookFor: useMutation({
+      mutationFn: (b: { slotId: string; guestId: string; summary?: string }) =>
+        req<Booking>(`/api/slots/${b.slotId}/book`, id, {
+          method: "POST",
+          body: JSON.stringify({
+            guestId: b.guestId,
+            ...(b.summary ? { summary: b.summary } : {}),
+          }),
+        }),
+      onSuccess: () => qc.invalidateQueries(),
     }),
     /** Admin only: book a screening call for a candidate who has no account yet. */
     bookOutreach: useMutation({
@@ -120,9 +167,28 @@ export function useSlotActions() {
         post(`/api/slots/${b.slotId}`, { start: b.start, end: b.end, ...ctx() }, "PATCH"),
       onSuccess: done,
     }),
+    /** Host: withdraw this availability for good. */
     cancel: useMutation({
       mutationFn: (b: { slotId: string; reason: string }) =>
         post(`/api/slots/${b.slotId}/cancel`, { reason: b.reason }),
+      onSuccess: done,
+    }),
+    /** Guest (or an admin on their behalf): cancel every upcoming booking at once. */
+    releaseAll: useMutation({
+      mutationFn: (b: { guestId: string; reason?: string }) =>
+        req<Booking[]>("/api/bookings/cancel-upcoming", id, {
+          method: "POST",
+          body: JSON.stringify({ guestId: b.guestId, reason: b.reason ?? "" }),
+        }),
+      onSuccess: done,
+    }),
+    /** Guest: give up a booking they hold; the time returns to the pool. */
+    release: useMutation({
+      mutationFn: (b: { bookingId: string; reason?: string }) =>
+        req<Booking>(`/api/bookings/${b.bookingId}/cancel`, id, {
+          method: "POST",
+          body: JSON.stringify({ reason: b.reason ?? "" }),
+        }),
       onSuccess: done,
     }),
   };
@@ -132,7 +198,8 @@ export function useSlotActions() {
 export interface AdminOverview {
   guests: User[];
   hosts: { host: User; slots: Slot[] }[];
-  bookings: { slot: Slot; guest: User }[];
+  bookings: { booking: Booking; slot: Slot; guest: User | undefined }[];
+  cancellations: Cancellation[];
 }
 export function useAdminOverview() {
   const { user } = useCurrentUser();

@@ -19,23 +19,26 @@ import {
   windowProblem,
   weekStartUtc,
   type AvailabilityType,
+  type Booking,
+  type Cancellation,
   type Slot,
 } from "@/mocks/db";
 import { alpha, tint } from "@/lib/color";
 import { cn } from "@/lib/utils";
 import { useCurrentUser } from "@/hooks/use-current-user";
-import { useOrgSettings, useSettings, useSlotActions, useSlots } from "@/lib/api";
+import { useHostDiary, useOrgSettings, useSettings, useSlotActions } from "@/lib/api";
 import {
   buildIcs,
   downloadFile,
   fmtDay,
   fmtKey,
+  fmtTime,
   localInputToIso,
   todayKey,
   weekStartKey,
 } from "@/lib/time";
 import { timeRange } from "./SlotList";
-import { AvailabilityCalendar, type CalView } from "./AvailabilityCalendar";
+import { AvailabilityCalendar, type CalView, type SlotState } from "./AvailabilityCalendar";
 import {
   SlotTimeFields,
   fieldClass,
@@ -51,13 +54,18 @@ export function HostView({ booking = false }: { booking?: boolean }) {
   // The admin's diary is screening calls for outreach: open slots are booked for a candidate,
   // not offered for anyone to take.
   const outreach = user?.role === "admin";
-  const { data: slots = [] } = useSlots();
+  const { data: diary } = useHostDiary();
+  const slots = diary?.slots ?? [];
+  const bookings = diary?.bookings ?? [];
+  const cancellations = diary?.cancellations ?? [];
   const { data: settings } = useSettings();
   const { data: org } = useOrgSettings();
   // Clicking any slot shows its details in the side panel; the dialogs are opened from there.
   const [selected, setSelected] = useState<Slot | null>(null);
   const [managing, setManaging] = useState<Slot | null>(null);
   const [bookingSlot, setBooking] = useState<Slot | null>(null);
+  // Admin only: a free slot can be reserved for an existing person, not just a new one.
+  const [bookingFor, setBookingFor] = useState<Slot | null>(null);
   const [creating, setCreating] = useState<string | null>(null);
   // Seven columns cannot be read on a phone, so small screens open on a single day.
   const [view, setView] = useState<CalView>(() =>
@@ -82,20 +90,52 @@ export function HostView({ booking = false }: { booking?: boolean }) {
   const shown = showCancelled ? slots : slots.filter((s) => s.status !== "cancelled");
   const weekIso = localInputToIso(`${weekStartKey(anchor)}T12:00`, timezone);
 
-  const label = (s: Slot) => (
-    <>
-      <span className="block truncate font-medium">{typeName(s.typeId)}</span>
-      <span className="block truncate opacity-80">
-        {timeRange(s, timezone)}
-        {s.status === "booked" ? ` · ${s.outreach?.name ?? name(s.bookedBy)}` : ""}
-      </span>
-      {/* The reason for the booking is already in the summary; the type name above covers the
-          rest, so repeating "Screening call · outreach" here only truncates in a narrow cell. */}
-      {s.summary && !s.summary.startsWith(typeName(s.typeId)) && (
-        <span className="block truncate opacity-70">{s.summary}</span>
-      )}
-    </>
-  );
+  /** The live booking occupying a slot, if any. */
+  const liveBooking = (slotId: string, status?: "provisional" | "confirmed") =>
+    bookings.find(
+      (b) => b.slotId === slotId && b.status !== "cancelled" && (!status || b.status === status),
+    );
+  const state = (s: Slot): SlotState => {
+    if (s.status === "cancelled") return "cancelled";
+    const live = liveBooking(s.id);
+    return live ? (live.status === "confirmed" ? "confirmed" : "provisional") : "open";
+  };
+  const bookingName = (b: { userId: string; outreach?: { name: string } }) =>
+    b.outreach?.name ?? name(b.userId);
+
+  const label = (s: Slot, compact = false) => {
+    const live = liveBooking(s.id);
+    // A short slot only has room for one short line. The colour already says which kind of time
+    // it is, so lead with the time (and who it is for), which is what you cannot infer.
+    if (compact)
+      return (
+        // The time never truncates; the person drops away when the cell is too narrow for both,
+        // rather than leaving a dangling separator.
+        <span className="flex min-w-0 text-[10px] leading-5">
+          <span className="shrink-0">
+            {fmtTime(s.start, timezone)}–{fmtTime(s.end, timezone)}
+          </span>
+          {live && <span className="truncate">{" · " + bookingName(live)}</span>}
+        </span>
+      );
+    // Colour already says which kind of time it is, so lead with the time range (never truncated)
+    // and the person, then the reason. A narrow cell keeps the detail in the panel on click.
+    return (
+      <>
+        {/* ~55px is what a week column leaves: the range fits at 10px, nothing wider does. */}
+        <span className="block truncate text-[10px] font-semibold leading-4 tabular-nums">
+          {fmtTime(s.start, timezone)}–{fmtTime(s.end, timezone)}
+        </span>
+        <span className="block truncate text-[11px] leading-4 opacity-80">
+          {typeName(s.typeId)}
+          {live ? ` · ${bookingName(live)}` : ""}
+        </span>
+        {live?.summary && !live.summary.startsWith(typeName(s.typeId)) && (
+          <span className="block truncate text-[10px] leading-4 opacity-70">{live.summary}</span>
+        )}
+      </>
+    );
+  };
 
   return (
     <div className="grid grid-cols-1 gap-5 sm:gap-6 lg:grid-cols-[minmax(0,1fr)_280px]">
@@ -107,6 +147,7 @@ export function HostView({ booking = false }: { booking?: boolean }) {
         anchor={anchor}
         onAnchor={setAnchor}
         color={(s) => types.find((t) => t.id === s.typeId)?.color}
+        state={state}
         blocked={blocked}
         onCreate={readOnly ? () => {} : setCreating}
         onSelect={setSelected}
@@ -208,26 +249,39 @@ export function HostView({ booking = false }: { booking?: boolean }) {
           </label>
         </div>
         <div className="rounded-xl border border-border bg-card p-4 text-sm">
-          {selected ? (
-            <SlotDetails
-              slot={selected}
-              onClose={() => setSelected(null)}
-              onManage={
-                readOnly || selected.status === "cancelled"
-                  ? undefined
-                  : () => {
-                      if (selected.status === "open" && outreach && booking) setBooking(selected);
-                      else setManaging(selected);
-                    }
-              }
-              manageLabel={
-                selected.status === "open" && outreach && booking
-                  ? "Book a candidate"
-                  : selected.status === "open"
-                    ? "Offer details"
-                    : "View or cancel"
-              }
-            />
+          {selected && slots.find((s) => s.id === selected.id) ? (
+            (() => {
+              // Re-read the slot from the diary on every render: a booking or cancellation changes
+              // what it is (and whether it is free) without the slot itself being replaced.
+              const current = slots.find((s) => s.id === selected.id)!;
+              const free = current.status === "open" && !liveBooking(current.id);
+              const canAct = !readOnly && current.status !== "cancelled";
+              const bookable = canAct && free && outreach && booking;
+              return (
+                <SlotDetails
+                  slot={current}
+                  bookings={bookings}
+                  cancellations={cancellations}
+                  onClose={() => setSelected(null)}
+                  onManage={
+                    !canAct
+                      ? undefined
+                      : () => {
+                          if (bookable) setBooking(current);
+                          else setManaging(current);
+                        }
+                  }
+                  manageLabel={
+                    bookable ? "Book a candidate" : free ? "Offer details" : "View or cancel"
+                  }
+                  extraAction={
+                    bookable
+                      ? { label: "Reserve for someone", onClick: () => setBookingFor(current) }
+                      : undefined
+                  }
+                />
+              );
+            })()
           ) : (
             <p className="text-muted-foreground">Select an appointment to see its details here.</p>
           )}
@@ -236,8 +290,16 @@ export function HostView({ booking = false }: { booking?: boolean }) {
       {creating && (
         <CreateDialog start={creating} slots={slots} onClose={() => setCreating(null)} />
       )}
-      {managing && <ManageDialog slot={managing} onClose={() => setManaging(null)} />}
+      {managing && (
+        <ManageDialog
+          slot={managing}
+          bookings={bookings}
+          cancellations={cancellations}
+          onClose={() => setManaging(null)}
+        />
+      )}
       {bookingSlot && <OutreachDialog slot={bookingSlot} onClose={() => setBooking(null)} />}
+      {bookingFor && <BookForDialog slot={bookingFor} onClose={() => setBookingFor(null)} />}
     </div>
   );
 }
@@ -363,8 +425,21 @@ function CreateDialog({
   );
 }
 
-function ManageDialog({ slot, onClose }: { slot: Slot; onClose: () => void }) {
+function ManageDialog({
+  slot,
+  bookings,
+  cancellations,
+  onClose,
+}: {
+  slot: Slot;
+  bookings: Booking[];
+  cancellations: Cancellation[];
+  onClose: () => void;
+}) {
   const { timezone, user, users } = useCurrentUser();
+  const live = bookings.find((b) => b.slotId === slot.id && b.status !== "cancelled");
+  const history = cancellations.filter((c) => c.slotId === slot.id);
+  const guest = live ? users.find((u) => u.id === live.userId) : undefined;
   const { reschedule, cancel } = useSlotActions();
   const [mode, setMode] = useState<"reschedule" | "cancel">("reschedule");
   const { data: settings } = useSettings();
@@ -414,28 +489,37 @@ function ManageDialog({ slot, onClose }: { slot: Slot; onClose: () => void }) {
           </DialogTitle>
           <DialogDescription>
             {timeRange(slot, timezone)}
-            {slot.status === "booked" ? " · already booked — the booking moves with it." : ""}
+            {live
+              ? ` · booked by ${live.outreach?.name ?? guest?.name ?? live.userId} — cancelling releases their booking too.`
+              : ""}
           </DialogDescription>
         </DialogHeader>
-        {slot.status === "booked" && (
+        {live && (
           <Button
             size="sm"
             variant="outline"
             className="w-fit"
             onClick={() =>
-              downloadFile(
-                `invite-${slot.id}.ics`,
-                buildIcs(
-                  slot,
-                  user,
-                  users.find((u) => u.id === slot.bookedBy),
-                ),
-                "text/calendar",
-              )
+              downloadFile(`invite-${slot.id}.ics`, buildIcs(slot, user, guest), "text/calendar")
             }
           >
             Download invite
           </Button>
+        )}
+        {history.length > 0 && (
+          <div className="rounded-lg border border-border bg-muted px-3 py-2 text-sm text-muted-foreground">
+            <p className="font-medium text-foreground">
+              {history.length === 1 ? "Cancelled before" : `Cancelled ${history.length} times`}
+            </p>
+            <ul className="mt-1 space-y-0.5">
+              {history.map((c) => (
+                <li key={c.id} className="truncate">
+                  {c.by === "host" ? "You" : c.name} · {fmtDay(c.at, timezone)}
+                  {c.reason ? ` — “${c.reason}”` : ""}
+                </li>
+              ))}
+            </ul>
+          </div>
         )}
         {mode === "reschedule" ? (
           <div className="space-y-2">
@@ -478,6 +562,112 @@ function ManageDialog({ slot, onClose }: { slot: Slot; onClose: () => void }) {
             </>
           )}
         </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/**
+ * Reserving a free slot for an existing person. The admin picks who it is for (and what the
+ * time is for, e.g. which interview round); the booking lands on that person's own diary and
+ * follows the same audience rules as if they had booked it themselves.
+ */
+function BookForDialog({ slot, onClose }: { slot: Slot; onClose: () => void }) {
+  const { timezone, users } = useCurrentUser();
+  const { bookFor } = useSlotActions();
+  const { data: settings } = useSettings();
+  const guests = users.filter((u) => u.role === "guest");
+  const [guestId, setGuestId] = useState(guests[0]?.id ?? "");
+  const [summary, setSummary] = useState("");
+
+  // Only people the time is actually offered to: an employee cannot take an interview round.
+  const allowed = (id: string) => {
+    const g = guests.find((u) => u.id === id);
+    if (!g) return false;
+    const t = settings?.types.find((x) => x.id === slot.typeId);
+    const audience = t?.audience;
+    if (!audience) return true;
+    return (
+      (g.kind === "employee" && audience === "employees") ||
+      (g.kind === "candidate" && audience === "candidates")
+    );
+  };
+  const eligible = guests.filter((u) => allowed(u.id));
+
+  const save = (e: React.FormEvent) => {
+    e.preventDefault();
+    bookFor.mutate(
+      { slotId: slot.id, guestId, summary },
+      {
+        onSuccess: (b) => {
+          const who = users.find((u) => u.id === b.userId)?.name ?? "that person";
+          toast.success(`Reserved for ${who}`);
+          onClose();
+        },
+        onError: err,
+      },
+    );
+  };
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent>
+        <form onSubmit={save} className="space-y-4">
+          <DialogHeader>
+            <DialogTitle>Reserve this time for someone</DialogTitle>
+            <DialogDescription>
+              {fmtDay(slot.start, timezone)} · {timeRange(slot, timezone)}. It goes on their diary
+              exactly as if they had reserved it themselves.
+            </DialogDescription>
+          </DialogHeader>
+          {eligible.length === 0 ? (
+            <p className="text-sm text-destructive">
+              Nobody can take this time: it is offered to an audience with no matching people.
+            </p>
+          ) : (
+            <>
+              <label className="block space-y-1 text-sm">
+                <span className="block font-medium">Whose diary</span>
+                <select
+                  className={fieldClass}
+                  value={guestId}
+                  onChange={(e) => setGuestId(e.target.value)}
+                  required
+                >
+                  {eligible.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.name} · {u.position}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block space-y-1 text-sm">
+                <span className="block font-medium">What it's for</span>
+                <Input
+                  value={summary}
+                  onChange={(e) => setSummary(e.target.value)}
+                  placeholder="e.g. Interview · Technical interview (round 2 of 3)"
+                  required
+                />
+                <span className="block text-xs text-muted-foreground">
+                  It appears on {users.find((u) => u.id === guestId)?.name ?? "their"} diary, so
+                  they know what they are coming to.
+                </span>
+              </label>
+            </>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              disabled={bookFor.isPending || eligible.length === 0 || !summary.trim()}
+            >
+              <Plus /> Reserve
+            </Button>
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   );
@@ -565,19 +755,28 @@ function OutreachDialog({ slot, onClose }: { slot: Slot; onClose: () => void }) 
 /** Everything about one slot, shown beside the calendar so nothing is hidden by a narrow cell. */
 function SlotDetails({
   slot,
+  bookings,
+  cancellations,
   onClose,
   onManage,
   manageLabel,
+  extraAction,
 }: {
   slot: Slot;
+  bookings: Booking[];
+  cancellations: Cancellation[];
   onClose: () => void;
   onManage?: (() => void) | undefined;
   manageLabel: string;
+  /** A second action for the same slot, e.g. reserving it for someone on the admin's behalf. */
+  extraAction?: { label: string; onClick: () => void } | undefined;
 }) {
   const { timezone, users } = useCurrentUser();
   const type = useSettings().data?.types.find((t) => t.id === slot.typeId);
+  const live = bookings.find((b) => b.slotId === slot.id && b.status !== "cancelled");
+  const history = cancellations.filter((c) => c.slotId === slot.id);
   const who =
-    slot.outreach?.name ?? users.find((u) => u.id === slot.bookedBy)?.name ?? slot.bookedBy;
+    live?.outreach?.name ?? users.find((u) => u.id === live?.userId)?.name ?? live?.userId;
 
   return (
     <div className="space-y-3">
@@ -596,25 +795,38 @@ function SlotDetails({
         </div>
         <div className="flex gap-2">
           <dt className="w-20 shrink-0">Status</dt>
-          <dd className="min-w-0 text-foreground capitalize">{slot.status}</dd>
+          <dd className="min-w-0 text-foreground">
+            {slot.status === "cancelled" ? "withdrawn" : live ? live.status : "open"}
+          </dd>
         </div>
-        {slot.status === "booked" && (
+        {live && (
           <div className="flex gap-2">
-            <dt className="w-20 shrink-0">Booked by</dt>
+            <dt className="w-20 shrink-0">
+              {live.status === "confirmed" ? "Booked by" : "Held by"}
+            </dt>
             <dd className="min-w-0 text-foreground">
               {who}
-              {slot.outreach && (
+              {live.outreach && (
                 <span className="block truncate text-xs text-muted-foreground">
-                  {slot.outreach.email} · {slot.outreach.phone}
+                  {live.outreach.email} · {live.outreach.phone}
                 </span>
               )}
             </dd>
           </div>
         )}
-        {slot.summary && (
+        {live?.summary && (
           <div className="flex gap-2">
             <dt className="w-20 shrink-0">For</dt>
-            <dd className="min-w-0 text-foreground">{slot.summary}</dd>
+            <dd className="min-w-0 text-foreground">{live.summary}</dd>
+          </div>
+        )}
+        {history.length > 0 && (
+          <div className="flex gap-2">
+            <dt className="w-20 shrink-0">Cancelled</dt>
+            <dd className="min-w-0 text-foreground">
+              {history.length === 1 ? "once" : `${history.length} times`}
+              {history[0]?.reason ? ` — “${history[0].reason}”` : ""}
+            </dd>
           </div>
         )}
         {slot.rescheduledFrom && (
@@ -633,9 +845,16 @@ function SlotDetails({
         )}
       </dl>
       {onManage && (
-        <Button size="sm" className="w-full" onClick={onManage}>
-          {manageLabel}
-        </Button>
+        <div className="space-y-2">
+          <Button size="sm" className="w-full" onClick={onManage}>
+            {manageLabel}
+          </Button>
+          {extraAction && (
+            <Button size="sm" variant="outline" className="w-full" onClick={extraAction.onClick}>
+              {extraAction.label}
+            </Button>
+          )}
+        </div>
       )}
     </div>
   );
